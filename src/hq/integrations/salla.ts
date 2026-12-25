@@ -1,0 +1,288 @@
+import { lease, one, q, release } from '../db/client';
+import { publish } from '../core/events';
+import { getSettings } from '../core/settings';
+import { STAGES, type OrderStage, type Workspace } from '../types';
+import { ApiError, apiFetch } from './http';
+import { credentials, disconnect, getIntegration, markConnected, markError, markSynced, readTokens, saveCursor, saveTokens } from './store';
+
+/*
+ * Salla Merchant API. Docs: https://docs.salla.dev/421118m0 (authorization), /421119m0 (webhooks),
+ * /5394146e0 (orders), /421125m0 (rate limits).
+ * - access tokens last 14 days, refresh tokens one month, and a refresh token works ONCE: refreshing is serialised.
+ */
+const ACCOUNTS = () => process.env.SALLA_ACCOUNTS_BASE ?? 'https://accounts.salla.sa';
+const API = () => process.env.SALLA_API_BASE ?? 'https://api.salla.dev/admin/v2';
+export const SALLA_SCOPES = 'offline_access orders.read_write products.read';
+
+export const SALLA_STATUSES: Record<string, { stage: OrderStage; name: string }> = {
+  payment_pending: { stage: 'awaiting_payment', name: 'Awaiting payment' },
+  request_quote: { stage: 'awaiting_payment', name: 'Quote requested' },
+  under_review: { stage: 'new', name: 'Under review' },
+  in_progress: { stage: 'in_progress', name: 'In progress' },
+  completed: { stage: 'ready', name: 'Processed' },
+  shipped: { stage: 'shipped', name: 'Shipped' },
+  delivering: { stage: 'shipped', name: 'Out for delivery' },
+  delivered: { stage: 'completed', name: 'Delivered' },
+  canceled: { stage: 'cancelled', name: 'Cancelled' },
+  restoring: { stage: 'refunded', name: 'Return in progress' },
+  restored: { stage: 'refunded', name: 'Returned' },
+};
+export function stageFor(slug: string, overrides: Record<string, string> = {}): OrderStage {
+  const o = overrides[slug] as OrderStage | undefined;
+  return o && STAGES.includes(o) ? o : SALLA_STATUSES[slug]?.stage ?? 'in_progress';
+}
+
+/* ---------- parsing (tolerant: list, detail and webhook payloads differ slightly) ---------- */
+type Json = Record<string, unknown>;
+const obj = (v: unknown): Json => (v && typeof v === 'object' && !Array.isArray(v) ? (v as Json) : {});
+const str = (v: unknown) => (v === null || v === undefined || v === '' ? null : String(v));
+const money = (v: unknown): { amount: number; currency: string } => {
+  const o = obj(v);
+  const n = Number(typeof v === 'object' ? o.amount : v);
+  return { amount: Number.isFinite(n) ? n : 0, currency: str(o.currency) ?? 'SAR' };
+};
+export function sallaDate(v: unknown): Date | null {
+  const raw = str(obj(v).date ?? v);
+  if (!raw) return null;
+  // "2026-12-24 13:18:29.000000" with a separate timezone; Salla stores report Asia/Riyadh.
+  const m = /^(\d{4}-\d\d-\d\d)[ T](\d\d:\d\d:\d\d)(\.\d+)?$/.exec(raw);
+  const tz = str(obj(v).timezone);
+  const d = new Date(m ? `${m[1]}T${m[2]}${tz === 'UTC' ? 'Z' : '+03:00'}` : raw);
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+
+export interface OrderInput {
+  id: string; reference: string; slug: string; statusName: string; total: number; currency: string; createdAt: Date;
+  customerName: string | null; customerPhone: string | null; city: string | null;
+  items: { id: string | null; name: string; quantity: number; total: number | null }[];
+  shippingStatus: string | null; paymentMethod: string | null;
+}
+
+export function parseOrder(raw: unknown): OrderInput | null {
+  const o = obj(raw);
+  const status = obj(o.status), amounts = obj(o.amounts), c = obj(o.customer), ship = obj(o.shipping);
+  const id = str(o.id), created = sallaDate(o.date ?? o.created_at), slug = str(status.slug);
+  if (!id || !created || !slug) return null;
+  const total = money(o.total ?? amounts.total);
+  const first = Array.isArray(o.shipments) ? obj(o.shipments[0]) : {};
+  return {
+    id, reference: str(o.reference_id) ?? id, slug, statusName: str(status.name) ?? SALLA_STATUSES[slug]?.name ?? slug,
+    total: total.amount, currency: total.currency, createdAt: created,
+    customerName: str([c.first_name, c.last_name].filter(Boolean).join(' ')) ?? str(c.name),
+    customerPhone: c.mobile ? `${str(c.mobile_code) ?? ''}${c.mobile}`.replace(/\D/g, '') : null,
+    city: str(c.city) ?? str(obj(ship.address).city),
+    items: (Array.isArray(o.items) ? o.items : []).map((i) => {
+      const x = obj(i), a = obj(x.amounts);
+      return { id: str(x.product_id ?? obj(x.product).id), name: str(x.name) ?? 'Item', quantity: Number(x.quantity) || 1, total: a.total ? money(a.total).amount : null };
+    }),
+    shippingStatus: str(first.status) ?? str(obj(ship.shipment).status) ?? str(obj(ship.company).name) ?? str(ship.company), paymentMethod: str(o.payment_method),
+  };
+}
+
+export interface ProductInput {
+  id: string; name: string; sku: string | null; price: number; currency: string; quantity: number | null; unlimited: boolean;
+  status: string | null; sold: number | null; image: string | null; url: string | null;
+}
+export function parseProduct(raw: unknown): ProductInput | null {
+  const p = obj(raw), price = money(p.price);
+  const id = str(p.id), name = str(p.name);
+  if (!id || !name) return null;
+  const qty = p.quantity === null || p.quantity === undefined ? null : Number(p.quantity);
+  return {
+    id, name, sku: str(p.sku), price: price.amount, currency: price.currency, quantity: Number.isFinite(qty as number) ? qty : null,
+    unlimited: p.unlimited_quantity === true, status: str(p.status), sold: Number.isFinite(Number(p.sold_quantity ?? NaN)) ? Number(p.sold_quantity) : null,
+    image: str(p.thumbnail) ?? str(obj(p.main_image).url ?? p.main_image), url: str(p.url) ?? str(obj(p.urls).customer),
+  };
+}
+
+/* ---------- storage ---------- */
+export async function upsertOrder(ws: Workspace, o: OrderInput, overrides?: Record<string, string>, statusAt?: Date) {
+  const map = overrides ?? (await getSettings(ws)).stageOverrides;
+  const since = statusAt ?? (o.slug === 'under_review' || o.slug === 'payment_pending' ? o.createdAt : new Date());
+  await q(
+    `insert into hq.orders as t (workspace, id, reference, status_slug, status_name, stage, total, currency, customer_name, customer_phone, city, items, shipping_status, payment_method, created_at, status_since)
+     values ($1,$2,$3,$4,$5,$6,$7::numeric,$8,$9,$10,$11,$12::text::jsonb,$13,$14,$15::timestamptz,$16::timestamptz)
+     on conflict (workspace, id) do update set status_slug = excluded.status_slug, status_name = excluded.status_name, stage = excluded.stage,
+       total = excluded.total, currency = excluded.currency,
+       customer_name = coalesce(excluded.customer_name, t.customer_name), customer_phone = coalesce(excluded.customer_phone, t.customer_phone), city = coalesce(excluded.city, t.city),
+       items = case when jsonb_array_length(excluded.items) > 0 then excluded.items else t.items end,
+       shipping_status = coalesce(excluded.shipping_status, t.shipping_status), payment_method = coalesce(excluded.payment_method, t.payment_method),
+       status_since = case when t.status_slug <> excluded.status_slug then excluded.status_since else t.status_since end, synced_at = now()`,
+    [ws, o.id, o.reference, o.slug, o.statusName, stageFor(o.slug, map), o.total, o.currency, o.customerName, o.customerPhone, o.city, JSON.stringify(o.items),
+      o.shippingStatus, o.paymentMethod, o.createdAt.toISOString(), since.toISOString()]);
+}
+export async function upsertProduct(ws: Workspace, p: ProductInput) {
+  await q(
+    `insert into hq.products as t (workspace, id, name, sku, price, currency, quantity, unlimited, status, sold, image, url)
+     values ($1,$2,$3,$4,$5::numeric,$6,$7::int,$8::boolean,$9,$10::int,$11,$12)
+     on conflict (workspace, id) do update set name = excluded.name, sku = excluded.sku, price = excluded.price, currency = excluded.currency, quantity = excluded.quantity,
+       unlimited = excluded.unlimited, status = excluded.status, sold = coalesce(excluded.sold, t.sold), image = excluded.image, url = excluded.url, synced_at = now()`,
+    [ws, p.id, p.name, p.sku, p.price, p.currency, p.quantity, p.unlimited, p.status, p.sold, p.image, p.url]);
+}
+
+/* ---------- OAuth ---------- */
+export const authorizeUrl = (clientId: string, redirect: string, state: string) =>
+  `${ACCOUNTS()}/oauth2/auth?${new URLSearchParams({ client_id: clientId, response_type: 'code', redirect_uri: redirect, scope: SALLA_SCOPES, state })}`;
+
+interface TokenResponse { access_token: string; refresh_token?: string; expires_in?: number; scope?: string }
+const tokenRequest = (body: Record<string, string>) =>
+  apiFetch<TokenResponse>('Salla', `${ACCOUNTS()}/oauth2/token`, {
+    method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' }, body: new URLSearchParams(body),
+  }).then((r) => r.data);
+
+const keep = (ws: Workspace, t: TokenResponse) =>
+  saveTokens(ws, 'salla', { access: t.access_token, refresh: t.refresh_token, expiresAt: Date.now() + (t.expires_in ?? 14 * 86400) * 1000 }, t.scope);
+
+export async function exchangeCode(ws: Workspace, code: string, redirect: string) {
+  const c = credentials(await getIntegration(ws, 'salla'));
+  await keep(ws, await tokenRequest({ grant_type: 'authorization_code', client_id: c.clientId, client_secret: c.clientSecret, code, redirect_uri: redirect, scope: SALLA_SCOPES }));
+  await testSalla(ws);
+}
+
+async function accessToken(ws: Workspace, force = false): Promise<string> {
+  for (let i = 0; i < 20; i++) {
+    const row = await getIntegration(ws, 'salla');
+    const t = readTokens(row);
+    if (!t) throw new ApiError('Salla', 401, 'The Salla store is not connected.');
+    // Refresh three days early: the refresh token itself only lives a month.
+    if (!force && (!t.expiresAt || t.expiresAt - Date.now() > 3 * 86_400_000)) return t.access;
+    if (!t.refresh) { if (!force && (t.expiresAt ?? 0) > Date.now()) return t.access; throw new ApiError('Salla', 401, 'Salla access expired. Reconnect the store.'); }
+    if (await lease('salla-refresh:' + ws, 30)) {
+      try {
+        const now = readTokens(await getIntegration(ws, 'salla'))!;
+        if (now.access !== t.access) return now.access; // refreshed by another instance while we waited
+        const c = credentials(row);
+        const n = await tokenRequest({ grant_type: 'refresh_token', client_id: c.clientId, client_secret: c.clientSecret, refresh_token: t.refresh });
+        await keep(ws, { ...n, refresh_token: n.refresh_token ?? t.refresh });
+        return n.access_token;
+      } finally { await release('salla-refresh:' + ws); }
+    }
+    await new Promise((r) => setTimeout(r, 500));
+    force = false;
+  }
+  throw new ApiError('Salla', 0, 'Timed out waiting for a Salla token refresh.');
+}
+
+async function call<T>(ws: Workspace, path: string, init: RequestInit = {}): Promise<T> {
+  const run = async (tok: string) =>
+    apiFetch<T>('Salla', `${API()}${path}`, { ...init, headers: { authorization: `Bearer ${tok}`, accept: 'application/json', ...(init.body ? { 'content-type': 'application/json' } : {}) } });
+  let r;
+  try { r = await run(await accessToken(ws)); }
+  catch (e) { if (e instanceof ApiError && e.status === 401 && readTokens(await getIntegration(ws, 'salla'))?.refresh) r = await run(await accessToken(ws, true)); else throw e; }
+  // Past the quota Salla allows one request a second: slow down before being told to.
+  const left = r.headers.get('x-ratelimit-remaining');
+  if (left !== null && Number(left) <= 1) await new Promise((x) => setTimeout(x, 1100));
+  return r.data;
+}
+
+export async function testSalla(ws: Workspace) {
+  const r = await call<{ data?: Json }>(ws, '/store/info').catch(async (e) => {
+    // store/info may not be covered by the granted scopes; orders always are.
+    if (e instanceof ApiError && e.status === 403) { await call(ws, '/orders?page=1&per_page=1'); return { data: {} }; }
+    throw e;
+  });
+  const d = obj(r.data), prev = (await getIntegration(ws, 'salla')).account;
+  await markConnected(ws, 'salla', { ...prev, ...(d.id ? { merchant: String(d.id) } : {}), ...(d.name ? { name: String(d.name) } : {}), ...(d.domain ? { domain: String(d.domain) } : {}) });
+}
+
+/* ---------- synchronisation ---------- */
+interface Page { data?: unknown[]; pagination?: { currentPage?: number; totalPages?: number } }
+
+/**
+ * First run walks back 90 days, a slice at a time. After that every run re-reads the last 3 days and re-checks
+ * older orders that are still open, which repairs anything a missed webhook left behind.
+ */
+export async function syncSalla(ws: Workspace, budgetMs = 40_000): Promise<{ orders: number; products: number; complete: boolean }> {
+  const started = Date.now();
+  const left = () => budgetMs - (Date.now() - started);
+  const overrides = (await getSettings(ws)).stageOverrides;
+  const cur = (await getIntegration(ws, 'salla')).cursor as { backfillPage?: number; backfillDone?: boolean; from?: string; productsAt?: number };
+  let orders = 0, products = 0;
+  try {
+    const from = cur.backfillDone ? new Date(Date.now() - 3 * 86_400_000).toISOString().slice(0, 10) : (cur.from ??= new Date(Date.now() - 90 * 86_400_000).toISOString().slice(0, 10));
+    let page = cur.backfillDone ? 1 : cur.backfillPage ?? 1;
+    for (;;) {
+      const r = await call<Page>(ws, `/orders?page=${page}&per_page=30&from_date=${from}`);
+      for (const raw of r.data ?? []) { const o = parseOrder(raw); if (o) { await upsertOrder(ws, o, overrides); orders++; } }
+      const done = !r.data?.length || page >= (r.pagination?.totalPages ?? page);
+      if (!cur.backfillDone) { cur.backfillPage = page + 1; if (done) cur.backfillDone = true; await saveCursor(ws, 'salla', cur); }
+      if (done || left() < 8000) break;
+      page++;
+    }
+    if (cur.backfillDone) {
+      const open = await q<{ id: string }>(
+        `select id from hq.orders where workspace = $1 and stage in ('awaiting_payment','new','in_progress','ready','shipped') and created_at < now() - interval '3 days' and synced_at < now() - interval '30 minutes' order by synced_at limit 25`, [ws]);
+      for (const { id } of open) { if (left() < 6000) break; await refreshOrder(ws, id); orders++; }
+    }
+    if (Date.now() - (cur.productsAt ?? 0) > 30 * 60_000 && left() > 6000) {
+      for (let p = 1; p <= 40; p++) {
+        const r = await call<Page>(ws, `/products?page=${p}&per_page=50`);
+        for (const raw of r.data ?? []) { const x = parseProduct(raw); if (x) { await upsertProduct(ws, x); products++; } }
+        if (!r.data?.length || p >= (r.pagination?.totalPages ?? p)) { cur.productsAt = Date.now(); await saveCursor(ws, 'salla', cur); break; }
+        if (left() < 4000) break;
+      }
+    }
+    await markSynced(ws, 'salla');
+    await publish(ws, 'orders', 'products');
+    return { orders, products, complete: !!cur.backfillDone };
+  } catch (e) {
+    await markError(ws, 'salla', e instanceof Error ? e.message : 'Sync failed');
+    throw e;
+  }
+}
+
+export async function refreshOrder(ws: Workspace, id: string) {
+  try {
+    const r = await call<{ data?: unknown }>(ws, `/orders/${encodeURIComponent(id)}`);
+    const o = parseOrder(r.data);
+    if (o) await upsertOrder(ws, o);
+  } catch (e) {
+    if (!(e instanceof ApiError && e.status === 404)) throw e;
+    await q('update hq.orders set synced_at = now() where workspace = $1 and id = $2', [ws, id]);
+  }
+}
+
+/** The only write to the store. Reached exclusively through an approved task. */
+export async function updateOrderStatus(ws: Workspace, id: string, slug: string): Promise<string> {
+  if (ws === 'demo') {
+    const s = SALLA_STATUSES[slug];
+    await q(`update hq.orders set status_slug = $3, status_name = $4, stage = $5, status_since = now() where workspace = 'demo' and id = $2 and $1 = 'demo'`, [ws, id, slug, s?.name ?? slug, stageFor(slug)]);
+    await publish(ws, 'orders');
+    return 'Demo order updated. Nothing was sent to Salla.';
+  }
+  await call(ws, `/orders/${encodeURIComponent(id)}/status`, { method: 'POST', body: JSON.stringify({ slug }) });
+  await refreshOrder(ws, id);
+  await publish(ws, 'orders');
+  return `Salla accepted the new status "${SALLA_STATUSES[slug]?.name ?? slug}".`;
+}
+
+/* ---------- webhooks ---------- */
+export async function handleSallaEvent(ws: Workspace, p: Json): Promise<void> {
+  const event = str(p.event) ?? '', data = obj(p.data), merchant = str(p.merchant);
+  if (event === 'app.store.authorize') {
+    // "Easy mode": Salla delivers the tokens here instead of through the browser redirect.
+    const access = str(data.access_token);
+    if (!access) throw new Error('app.store.authorize arrived without a token');
+    const exp = Number(data.expires);
+    await saveTokens(ws, 'salla', { access, refresh: str(data.refresh_token) ?? undefined, expiresAt: exp > 1e9 ? exp * 1000 : Date.now() + 14 * 86_400_000 }, str(data.scope) ?? undefined);
+    await markConnected(ws, 'salla', merchant ? { merchant } : undefined);
+    return;
+  }
+  const known = (await getIntegration(ws, 'salla')).account.merchant;
+  if (known && merchant && known !== merchant) return; // another store that installed the same app
+  if (event === 'app.uninstalled') { await disconnect(ws, 'salla'); return; }
+  if (event.startsWith('order.')) {
+    const nested = obj(data.order), id = str(nested.id) ?? str(data.id);
+    const full = parseOrder(Object.keys(nested).length ? nested : data);
+    if (full) await upsertOrder(ws, full, undefined, event === 'order.created' ? full.createdAt : new Date());
+    // The event may carry a partial order: the API is the source of truth when we can reach it.
+    if (ws === 'live' && id && !(full && full.items.length)) await refreshOrder(ws, id);
+    if (event === 'order.deleted' && id) await q('delete from hq.orders where workspace = $1 and id = $2', [ws, id]);
+    await publish(ws, 'orders');
+  } else if (event.startsWith('product.')) {
+    if (event === 'product.deleted') await q('delete from hq.products where workspace = $1 and id = $2', [ws, str(data.id)]);
+    else { const x = parseProduct(data); if (x) await upsertProduct(ws, x); }
+    await publish(ws, 'products');
+  }
+}
+export const orderById = (ws: Workspace, id: string) => one('select * from hq.orders where workspace = $1 and id = $2', [ws, id]);

@@ -1,0 +1,77 @@
+import { one, q } from '../db/client';
+import type { Workspace } from '../types';
+
+/**
+ * Every number the headquarters shows for a period comes from here, so an office, a report and the assistant
+ * can never disagree.
+ *
+ *  orders          created in the period
+ *  sales           total of those orders, excluding unpaid and cancelled ones
+ *  refunds         total of the period's orders that were returned or are being returned
+ *  net revenue     sales minus refunds
+ *  response time   length of customer turns that started in the period and were answered
+ *  response rate   answered turns / all turns that started in the period
+ */
+export interface Metrics {
+  orders: { total: number; sales: number; refunds: number; revenue: number; average: number | null; paid: number; cancelled: number; refunded: number };
+  whatsapp: { incoming: number; outgoing: number; conversations: number; turns: number; answered: number; rate: number | null; avgSeconds: number | null; medianSeconds: number | null };
+  tiktok: { views: number | null; followers: number | null; followerGain: number | null; published: number; viewsFrom: string | null };
+  tasks: { created: number; completed: number };
+  finance: { expenses: number; marketing: number; costOfGoods: number; entries: number; estimatedProfit: number | null };
+}
+
+export async function metrics(ws: Workspace, from: Date, to: Date): Promise<Metrics> {
+  const p = [ws, from.toISOString(), to.toISOString()];
+  const [o, m, t, soc, vids, tk, ex] = await Promise.all([
+    one<Record<string, number>>(
+      `select count(*)::int as total,
+        count(*) filter (where stage not in ('awaiting_payment','cancelled'))::int as paid,
+        coalesce(sum(total) filter (where stage not in ('awaiting_payment','cancelled')),0)::float8 as sales,
+        coalesce(sum(total) filter (where stage = 'refunded'),0)::float8 as refunds,
+        count(*) filter (where stage = 'cancelled')::int as cancelled, count(*) filter (where stage = 'refunded')::int as refunded
+       from hq.orders where workspace = $1 and created_at >= $2::timestamptz and created_at < $3::timestamptz`, p),
+    one<Record<string, number>>(
+      `select count(*) filter (where direction = 'in')::int as incoming, count(*) filter (where direction = 'out')::int as outgoing,
+        count(distinct conversation_id) filter (where direction = 'in')::int as conversations
+       from hq.messages where workspace = $1 and at >= $2::timestamptz and at < $3::timestamptz`, p),
+    one<Record<string, number | null>>(
+      `select count(*)::int as turns, count(answered_at)::int as answered, avg(extract(epoch from answered_at - started_at))::float8 as avg,
+        (percentile_cont(0.5) within group (order by extract(epoch from answered_at - started_at)))::float8 as median
+       from hq.response_turns where workspace = $1 and started_at >= $2::timestamptz and started_at < $3::timestamptz and coalesce(answered_by,'') <> 'closed'`, p),
+    // Views and followers are running totals: a period is the difference between two daily snapshots.
+    q<{ day: string; views: number | null; followers: number | null }>(
+      `select to_char(day,'YYYY-MM-DD') as day, views::float8 as views, followers::float8 as followers from hq.social_snapshots
+       where workspace = $1 and day >= (($2::timestamptz + interval '3 hours') at time zone 'UTC')::date - 1 and day <= (($3::timestamptz - interval '1 second' + interval '3 hours') at time zone 'UTC')::date order by day`, p),
+    one<{ n: number }>(`select count(*)::int as n from hq.social_videos where workspace = $1 and created_at >= $2::timestamptz and created_at < $3::timestamptz`, p),
+    one<Record<string, number>>(
+      `select count(*) filter (where created_at >= $2::timestamptz and created_at < $3::timestamptz)::int as created,
+        count(*) filter (where completed_at >= $2::timestamptz and completed_at < $3::timestamptz)::int as completed from hq.tasks where workspace = $1`, p),
+    one<Record<string, number>>(
+      `select count(*)::int as entries, coalesce(sum(amount),0)::float8 as all, coalesce(sum(amount) filter (where category = 'marketing'),0)::float8 as marketing,
+        coalesce(sum(amount) filter (where category = 'cost_of_goods'),0)::float8 as cogs
+       from hq.expenses where workspace = $1 and spent_on >= (($2::timestamptz + interval '3 hours') at time zone 'UTC')::date and spent_on < (($3::timestamptz + interval '3 hours' + interval '23 hours 59 minutes') at time zone 'UTC')::date`, p),
+  ]);
+  const a = soc[0], z = soc[soc.length - 1];
+  const diff = (k: 'views' | 'followers') => (soc.length > 1 && a[k] !== null && z[k] !== null ? Math.max(k === 'views' ? 0 : -Infinity, z[k]! - a[k]!) : null);
+  const revenue = o!.sales - o!.refunds;
+  return {
+    orders: { total: o!.total, paid: o!.paid, sales: o!.sales, refunds: o!.refunds, revenue, average: o!.paid ? o!.sales / o!.paid : null, cancelled: o!.cancelled, refunded: o!.refunded },
+    whatsapp: { incoming: m!.incoming, outgoing: m!.outgoing, conversations: m!.conversations, turns: t!.turns!, answered: t!.answered!, rate: t!.turns ? t!.answered! / t!.turns : null, avgSeconds: t!.avg, medianSeconds: t!.median },
+    tiktok: { views: diff('views'), followers: z?.followers ?? null, followerGain: diff('followers'), published: vids!.n, viewsFrom: a?.day ?? null },
+    tasks: { created: tk!.created, completed: tk!.completed },
+    // Profit needs the cost of what was sold. Without it there is no honest number to show.
+    finance: { expenses: ex!.all, marketing: ex!.marketing, costOfGoods: ex!.cogs, entries: ex!.entries, estimatedProfit: ex!.cogs > 0 ? revenue - ex!.all : null },
+  };
+}
+
+export interface Backlog { delayed: number; unanswered: number; overdue: number; approvals: number; longestWaitSeconds: number | null; open: number }
+export async function backlog(ws: Workspace): Promise<Backlog> {
+  const [t, c] = await Promise.all([
+    one<Record<string, number>>(
+      `select count(*) filter (where rule = 'order-delay')::int as delayed, count(*) filter (where due_at < now())::int as overdue,
+        count(*) filter (where status = 'needs_approval')::int as approvals, count(*)::int as open from hq.tasks where workspace = $1 and status <> 'completed'`, [ws]),
+    one<{ unanswered: number; longest: number | null }>(
+      `select count(*)::int as unanswered, max(extract(epoch from now() - waiting_since))::float8 as longest from hq.conversations where workspace = $1 and waiting_since is not null and status <> 'closed'`, [ws]),
+  ]);
+  return { delayed: t!.delayed, overdue: t!.overdue, approvals: t!.approvals, open: t!.open, unanswered: c!.unanswered, longestWaitSeconds: c!.longest };
+}

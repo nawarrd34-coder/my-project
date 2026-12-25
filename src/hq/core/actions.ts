@@ -1,0 +1,177 @@
+import { z } from 'zod';
+import { checkConversations, runAllRules } from '../agents/rules';
+import { runAgentOnTask, suggestReply } from '../agents/suggest';
+import { tick } from '../agents/tick';
+import { ask } from '../agents/assistant';
+import { one, q } from '../db/client';
+import { SALLA_STATUSES, stageFor, syncSalla, testSalla, updateOrderStatus } from '../integrations/salla';
+import { disconnect, saveCredentials } from '../integrations/store';
+import { syncTiktok } from '../integrations/tiktok';
+import { sendReply, testWhatsapp } from '../integrations/whatsapp';
+import { saveReport } from '../reports/report';
+import type { Permission, Role } from '../types';
+import { HttpError, type Session } from './auth';
+import { hashPassword } from './crypto';
+import { demoReady, resetDemo, seedDemo, simulate, SIMULATIONS } from './demo';
+import { audit, publish } from './events';
+import { ROLE_PERMISSIONS, visibleDepartments } from './permissions';
+import { rosterById } from './roster';
+import { getSettings, OperationsSettings, putSetting } from './settings';
+import { createTask, getTask, setStatus } from './tasks';
+
+const id = z.string().min(1).max(200), uuid = z.string().uuid(), text = (n: number) => z.string().trim().min(1).max(n);
+const provider = z.enum(['salla', 'whatsapp', 'tiktok']);
+const roles = Object.keys(ROLE_PERMISSIONS) as [Role, ...Role[]];
+const departments = z.enum(['ecommerce', 'support', 'social', 'creative', 'operations', 'finance', 'it', 'management']);
+
+function action<S extends z.ZodType>(perm: Permission | null, schema: S, run: (s: Session, i: z.infer<S>) => Promise<unknown>) {
+  return { perm, schema, run: run as (s: Session, i: unknown) => Promise<unknown> };
+}
+async function visibleTask(s: Session, taskId: string) {
+  const t = await getTask(s.workspace, taskId), v = visibleDepartments(s.role);
+  if (v && !v.includes(t.department)) throw new HttpError(403, 'Your role does not include this department.');
+  return t;
+}
+const liveOnly = (s: Session) => { if (s.workspace !== 'live') throw new HttpError(400, 'Switch to the live workspace to change integrations.'); };
+
+/** Every state change a person can make. Permission, input and audit are enforced in one place. */
+export const ACTIONS = {
+  'task.create': action('tasks.write', z.object({ title: text(160), description: z.string().max(2000).default(''), department: departments, assignee: id.nullable().optional(), priority: z.enum(['low', 'normal', 'high', 'urgent']).default('normal'), dueAt: z.string().datetime().nullable().optional() }), async (s, i) => {
+    const v = visibleDepartments(s.role);
+    if (v && !v.includes(i.department)) throw new HttpError(403, 'Your role can only create tasks for its own department.');
+    if (i.assignee && !rosterById[i.assignee]) throw new HttpError(400, 'Unknown employee.');
+    return createTask(s.workspace, { title: i.title, description: i.description, department: i.department, assignee: i.assignee ?? undefined, priority: i.priority, dueAt: i.dueAt ? new Date(i.dueAt) : null, source: 'manual', actor: s.name });
+  }),
+  'task.move': action('tasks.write', z.object({ id: uuid, to: z.enum(['assigned', 'in_progress', 'completed']), note: z.string().max(1000).optional() }), async (s, i) => {
+    const t = await visibleTask(s, i.id);
+    if (t.status === 'needs_approval') throw new HttpError(409, 'This task is waiting for a decision in Waiting for You.');
+    if (i.to === 'completed' && !i.note?.trim()) throw new HttpError(400, 'Say briefly how it was completed.');
+    return setStatus(s.workspace, i.id, i.to, s.name, { note: i.note, evidence: i.to === 'completed' ? i.note : undefined });
+  }),
+  'task.assign': action('tasks.write', z.object({ id: uuid, assignee: id }), async (s, i) => {
+    const t = await visibleTask(s, i.id), e = rosterById[i.assignee];
+    if (!e) throw new HttpError(400, 'Unknown employee.');
+    if (t.status === 'completed') throw new HttpError(409, 'This task is already completed.');
+    return setStatus(s.workspace, i.id, t.status === 'detected' ? 'assigned' : t.status, s.name, { assignee: i.assignee, note: `Assigned to ${e.name}` });
+  }),
+  'task.note': action('tasks.write', z.object({ id: uuid, note: text(1000) }), async (s, i) => { const t = await visibleTask(s, i.id); return setStatus(s.workspace, i.id, t.status, s.name, { note: i.note }); }),
+  'task.requestApproval': action('tasks.write', z.object({ id: uuid, question: text(500) }), async (s, i) => { await visibleTask(s, i.id); return setStatus(s.workspace, i.id, 'needs_approval', s.name, { note: i.question, approval: { kind: 'decision', question: i.question, requestedBy: s.name } }); }),
+  'task.prepare': action('tasks.write', z.object({ id: uuid }), async (s, i) => { await visibleTask(s, i.id); return { text: await runAgentOnTask(s.workspace, i.id, s.name) }; }),
+  'approval.decide': action('approvals.decide', z.object({ id: uuid, decision: z.enum(['approved', 'rejected', 'changes']), note: z.string().max(1000).optional(), assignee: id.optional() }), async (s, i) => {
+    const t = await getTask(s.workspace, i.id);
+    if (t.status !== 'needs_approval' || !t.approval) throw new HttpError(409, 'This item has already been decided.');
+    if (i.decision !== 'approved' && !i.note?.trim()) throw new HttpError(400, 'Add a short reason so the team knows what to do.');
+    if (i.assignee && !rosterById[i.assignee]) throw new HttpError(400, 'Unknown employee.');
+    const a = { ...t.approval, decision: i.decision, decidedBy: s.name, decidedAt: new Date().toISOString(), note: i.note };
+    // Claim the decision first, so two clicks can never run the action twice.
+    await setStatus(s.workspace, i.id, 'in_progress', s.name, { approval: a, assignee: i.assignee, note: `${{ approved: 'Approved', rejected: 'Rejected', changes: 'Changes requested' }[i.decision]}${i.note ? `: ${i.note}` : ''}` });
+    await audit(s.workspace, s.name, `approval.${i.decision}`, `#${t.number} ${t.title}`, { note: i.note });
+    if (i.decision === 'approved' && a.action) {
+      try {
+        const outcome = await updateOrderStatus(s.workspace, a.action.orderId, a.action.slug);
+        await audit(s.workspace, s.name, 'salla.order.status', a.action.orderId, { slug: a.action.slug });
+        return await setStatus(s.workspace, i.id, 'completed', 'salla', { approval: { ...a, outcome }, evidence: outcome });
+      } catch (e) {
+        const outcome = e instanceof Error ? e.message : 'The action failed.';
+        await setStatus(s.workspace, i.id, 'needs_approval', 'salla', { approval: { ...t.approval, outcome }, note: `Approved, but it did not go through: ${outcome}` });
+        throw new HttpError(502, `Approved, but it did not go through. ${outcome}`);
+      }
+    }
+    if (i.decision === 'rejected') return setStatus(s.workspace, i.id, 'completed', s.name, { evidence: `Rejected: ${i.note}` });
+    return setStatus(s.workspace, i.id, 'assigned', s.name, { note: i.decision === 'approved' ? 'Back to the team to carry out.' : 'Back to the team for changes.' });
+  }),
+  'order.requestStatus': action('orders.write', z.object({ orderId: id, slug: z.enum(Object.keys(SALLA_STATUSES) as [string, ...string[]]), reason: text(500) }), async (s, i) => {
+    const o = await one<{ reference: string; status_name: string }>('select reference, status_name from hq.orders where workspace = $1 and id = $2', [s.workspace, i.orderId]);
+    if (!o) throw new HttpError(404, 'This order is not in the synchronised records.');
+    const to = SALLA_STATUSES[i.slug].name;
+    return createTask(s.workspace, { title: `Change order ${o.reference} to ${to}`, description: `Now: ${o.status_name}. Reason: ${i.reason}`, department: 'ecommerce', priority: i.slug === 'canceled' ? 'high' : 'normal', source: 'manual', entity: { type: 'order', id: i.orderId }, actor: s.name, dueAt: new Date(Date.now() + 86_400_000),
+      approval: { kind: 'order_action', requestedBy: s.name, question: `Change order ${o.reference} from ${o.status_name} to ${to} in Salla?`, action: { type: 'order.status', orderId: i.orderId, slug: i.slug } } });
+  }),
+  'whatsapp.send': action('whatsapp.reply', z.object({ conversationId: id, text: text(4000) }), async (s, i) => {
+    await sendReply(s.workspace, i.conversationId, i.text, s.name);
+    await q('update hq.conversations set assigned_to = coalesce(assigned_to, $3) where workspace = $1 and id = $2', [s.workspace, i.conversationId, s.name]);
+    await audit(s.workspace, s.name, 'whatsapp.reply', i.conversationId);
+    await checkConversations(s.workspace);
+  }),
+  'whatsapp.suggest': action('whatsapp.reply', z.object({ conversationId: id }), (s, i) => suggestReply(s.workspace, i.conversationId)),
+  'whatsapp.update': action('whatsapp.reply', z.object({ conversationId: id, status: z.enum(['open', 'in_progress', 'closed']).optional(), assignee: z.string().max(120).nullable().optional(), escalated: z.boolean().optional() }), async (s, i) => {
+    const r = await q(`update hq.conversations set status = coalesce($3, status), assigned_to = case when $4::boolean then $5 else assigned_to end, escalated = coalesce($6::boolean, escalated),
+        closed_at = case when $3 = 'closed' then now() else closed_at end, waiting_since = case when $3 = 'closed' then null else waiting_since end where workspace = $1 and id = $2 returning id`,
+      [s.workspace, i.conversationId, i.status ?? null, i.assignee !== undefined, i.assignee ?? null, i.escalated ?? null]);
+    if (!r.length) throw new HttpError(404, 'This conversation no longer exists.');
+    if (i.status === 'closed') await q(`update hq.response_turns set answered_at = now(), answered_by = 'closed' where workspace = $1 and conversation_id = $2 and answered_at is null`, [s.workspace, i.conversationId]);
+    await audit(s.workspace, s.name, 'whatsapp.conversation', i.conversationId, { status: i.status, assignee: i.assignee, escalated: i.escalated });
+    await publish(s.workspace, 'whatsapp');
+    await checkConversations(s.workspace);
+  }),
+  'expense.add': action('finance.write', z.object({ category: z.enum(['cost_of_goods', 'marketing', 'shipping', 'salaries', 'rent', 'software', 'other']), amount: z.number().positive().max(1e9), note: z.string().max(300).default(''), spentOn: z.string().date() }), async (s, i) => {
+    await q('insert into hq.expenses (workspace, category, amount, note, spent_on, created_by) values ($1,$2,$3::numeric,$4,$5::date,$6)', [s.workspace, i.category, i.amount, i.note, i.spentOn, s.name]);
+    await audit(s.workspace, s.name, 'expense.add', i.category, { amount: i.amount });
+    await publish(s.workspace, 'finance');
+  }),
+  'expense.remove': action('finance.write', z.object({ id: uuid }), async (s, i) => {
+    const [e] = await q('delete from hq.expenses where workspace = $1 and id = $2::uuid returning category, amount::float8 as amount, note', [s.workspace, i.id]);
+    if (e) await audit(s.workspace, s.name, 'expense.remove', i.id, e);
+    await publish(s.workspace, 'finance');
+  }),
+  'meeting.start': action('meetings.run', z.object({ kind: z.enum(['daily', 'weekly', 'monthly']) }), async (s, i) => {
+    if (await one(`select 1 from hq.meetings where workspace = $1 and status = 'running'`, [s.workspace])) throw new HttpError(409, 'A meeting is already running.');
+    const m = await one<{ id: string }>('insert into hq.meetings (workspace, kind, started_by) values ($1,$2,$3) returning id', [s.workspace, i.kind, s.name]);
+    await publish(s.workspace, 'meetings', 'employees');
+    try {
+      const report = await saveReport(s.workspace, i.kind);
+      await q('update hq.meetings set report_id = $2::uuid where id = $1::uuid', [m!.id, report]);
+      await publish(s.workspace, 'meetings');
+      return { id: m!.id, report };
+    } catch (e) { await q(`update hq.meetings set status = 'done', ended_at = now() where id = $1::uuid`, [m!.id]); await publish(s.workspace, 'meetings', 'employees'); throw e; }
+  }),
+  'meeting.end': action('meetings.run', z.object({}), async (s) => { await q(`update hq.meetings set status = 'done', ended_at = now() where workspace = $1 and status = 'running'`, [s.workspace]); await publish(s.workspace, 'meetings', 'employees'); }),
+  'report.generate': action('reports.read', z.object({ kind: z.enum(['daily', 'weekly', 'monthly']), complete: z.boolean().default(false) }), async (s, i) => ({ id: await saveReport(s.workspace, i.kind, { complete: i.complete }) })),
+  'assistant.ask': action('reports.read', z.object({ question: text(600), history: z.array(z.object({ role: z.enum(['user', 'assistant']), text: z.string().max(4000) })).max(12).default([]) }), (s, i) => ask(s, i.question, i.history)),
+  'sync.now': action('tasks.read', z.object({ provider: provider.optional() }), async (s, i) => {
+    if (s.workspace === 'demo') { await tick('demo', true); return { message: 'Demo checks ran. There is no real platform behind this workspace.' }; }
+    if (i.provider === 'salla') { const r = await syncSalla('live'); await runAllRules('live'); return { message: `Read ${r.orders} orders and ${r.products} products.${r.complete ? '' : ' Older orders are still loading.'}` }; }
+    if (i.provider === 'tiktok') { const r = await syncTiktok('live'); await runAllRules('live'); return { message: `Read ${r.videos} videos.` }; }
+    if (i.provider === 'whatsapp') { await testWhatsapp('live'); return { message: 'The number answers. Messages arrive by webhook.' }; }
+    return { message: (await tick('live', true)).join(', ') };
+  }),
+  'integration.save': action('settings.manage', z.object({ provider, values: z.record(z.string(), z.string().max(4000)) }), async (s, i) => { liveOnly(s); await saveCredentials('live', i.provider, i.values); await audit('live', s.name, 'integration.credentials', i.provider, { fields: Object.keys(i.values).filter((k) => i.values[k]) }); }),
+  'integration.test': action('settings.manage', z.object({ provider }), async (s, i) => {
+    liveOnly(s);
+    if (i.provider === 'salla') await testSalla('live'); else if (i.provider === 'whatsapp') await testWhatsapp('live'); else await syncTiktok('live');
+    return { message: 'The connection works.' };
+  }),
+  'integration.disconnect': action('settings.manage', z.object({ provider }), async (s, i) => { liveOnly(s); await disconnect('live', i.provider); await audit('live', s.name, 'integration.disconnect', i.provider); }),
+  'settings.save': action('settings.manage', OperationsSettings.partial(), async (s, i) => {
+    const next = OperationsSettings.parse({ ...(await getSettings(s.workspace)), ...i });
+    await putSetting(s.workspace, 'operations', next);
+    if (i.stageOverrides) for (const slug of Object.keys(SALLA_STATUSES)) await q('update hq.orders set stage = $3 where workspace = $1 and status_slug = $2', [s.workspace, slug, stageFor(slug, next.stageOverrides)]);
+    await audit(s.workspace, s.name, 'settings.save', Object.keys(i).join(', '));
+    await publish(s.workspace, 'settings', 'orders');
+    await runAllRules(s.workspace);
+  }),
+  'user.add': action('settings.manage', z.object({ name: text(80), email: z.string().email().max(200), role: z.enum(roles), password: z.string().min(10).max(200) }), async (s, i) => {
+    const r = await q('insert into hq.users (email, name, role, password_hash) values ($1,$2,$3,$4) on conflict (email) do nothing returning id', [i.email.toLowerCase(), i.name, i.role, await hashPassword(i.password)]);
+    if (!r.length) throw new HttpError(409, 'Someone already uses this email.');
+    await audit('live', s.name, 'user.add', i.email, { role: i.role });
+  }),
+  'user.update': action('settings.manage', z.object({ id: uuid, role: z.enum(roles).optional(), active: z.boolean().optional() }), async (s, i) => {
+    if (i.id === s.userId) throw new HttpError(400, 'You can\'t change your own access.');
+    await q('update hq.users set role = coalesce($2, role), active = coalesce($3::boolean, active) where id = $1::uuid', [i.id, i.role ?? null, i.active ?? null]);
+    if (i.active === false) await q('delete from hq.sessions where user_id = $1::uuid', [i.id]);
+    await audit('live', s.name, 'user.update', i.id, { role: i.role, active: i.active });
+  }),
+  'employee.link': action('settings.manage', z.object({ id, userId: uuid.nullable() }), async (s, i) => {
+    if (rosterById[i.id]?.kind !== 'person') throw new HttpError(400, 'Agents can\'t be linked to an account.');
+    for (const ws of ['live', 'demo']) await q(`update hq.employees set user_id = $3::uuid, name = coalesce((select name from hq.users where id = $3::uuid), $4) where workspace = $1 and id = $2`, [ws, i.id, i.userId, rosterById[i.id].name]);
+    await audit('live', s.name, 'employee.link', i.id, { userId: i.userId });
+    await publish(s.workspace, 'employees');
+  }),
+  'workspace.switch': action(null, z.object({ to: z.enum(['live', 'demo']) }), async (s, i) => {
+    if (i.to === 'demo' && !(await demoReady())) await seedDemo();
+    await q('update hq.sessions set workspace = $2 where token_hash = $1', [s.tokenHash, i.to]);
+  }),
+  'demo.reset': action('settings.manage', z.object({ seed: z.boolean().default(true) }), async (_s, i) => { if (i.seed) await seedDemo(); else await resetDemo(); }),
+  'demo.simulate': action('tasks.write', z.object({ kind: z.enum(SIMULATIONS) }), async (s, i) => { if (s.workspace !== 'demo') throw new HttpError(400, 'Simulations only exist in the demo workspace.'); return { message: await simulate(i.kind) }; }),
+} as const;
+export type ActionName = keyof typeof ACTIONS;

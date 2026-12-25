@@ -17,7 +17,7 @@ const nextConfig: NextConfig = {
   // development-only double mount would then find lost.
   reactStrictMode: false,
   // Headless Chromium (PDF rendering) must stay external to the server bundle.
-  serverExternalPackages: ['puppeteer-core', '@sparticuz/chromium'],
+  serverExternalPackages: ['puppeteer-core', '@sparticuz/chromium', '@electric-sql/pglite'],
   // Fonts and the brand mark are read from disk when the PDF is rendered.
   outputFileTracingIncludes: {
     // @sparticuz/chromium reads its compressed browser from bin/ at runtime; the file

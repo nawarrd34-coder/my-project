@@ -1,0 +1,20 @@
+// One import for the tests, evaluated after they have set the environment.
+export * as actions from '../src/hq/core/actions';
+export * as assistant from '../src/hq/agents/assistant';
+export * as auth from '../src/hq/core/auth';
+export * as crypto from '../src/hq/core/crypto';
+export * as db from '../src/hq/db/client';
+export * as demo from '../src/hq/core/demo';
+export * as employees from '../src/hq/core/employees';
+export * as metrics from '../src/hq/reports/metrics';
+export * as permissions from '../src/hq/core/permissions';
+export * as rules from '../src/hq/agents/rules';
+export * as salla from '../src/hq/integrations/salla';
+export * as store from '../src/hq/integrations/store';
+export * as tasks from '../src/hq/core/tasks';
+export * as tick from '../src/hq/agents/tick';
+export * as tiktok from '../src/hq/integrations/tiktok';
+export * as time from '../src/hq/core/time';
+export * as views from '../src/hq/core/views';
+export * as webhooks from '../src/hq/integrations/webhooks';
+export * as whatsapp from '../src/hq/integrations/whatsapp';

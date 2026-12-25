@@ -1,0 +1,95 @@
+import { one, q } from '../db/client';
+import { audit, publish } from '../core/events';
+import { lastComplete, periodFor, type Period } from '../core/time';
+import type { MeetingKind, Provider, Workspace } from '../types';
+import { narrate } from './ai';
+import { backlog, metrics, type Backlog, type Metrics } from './metrics';
+
+export interface Line { label: string; value: string; raw: number | null; prev: number | null; change: number | null; good: 'up' | 'down' | null; source: string; missing?: string }
+export interface ReportData {
+  kind: MeetingKind; from: string; to: string; prevFrom: string; prevTo: string; partial: boolean;
+  sections: { id: string; title: string; room: string; lines: Line[] }[];
+  backlog: Backlog;
+  issues: { title: string; detail: string; taskId?: string; priority: string }[];
+  achievements: string[];
+  priorities: string[];
+  sources: { provider: Provider; status: string; lastSync: string | null }[];
+}
+
+const nf = new Intl.NumberFormat('en', { maximumFractionDigits: 0 });
+export const sar = (n: number) => `${nf.format(n)} SAR`;
+export const duration = (s: number | null) => (s === null ? 'No data' : s < 90 ? `${Math.round(s)} sec` : s < 5400 ? `${Math.round(s / 60)} min` : s < 172800 ? `${(s / 3600).toFixed(1)} h` : `${(s / 86400).toFixed(1)} days`);
+export const change = (a: number | null, b: number | null) => (a === null || b === null || b === 0 ? null : (a - b) / Math.abs(b));
+
+export async function buildReport(ws: Workspace, kind: MeetingKind, p: Period, partial: boolean): Promise<ReportData> {
+  const [cur, prev, bl, integ, issues, wins] = await Promise.all([
+    metrics(ws, p.from, p.to), metrics(ws, p.prevFrom, p.prevTo), backlog(ws),
+    q<{ provider: Provider; status: string; last_sync_at: string | null; last_event_at: string | null }>('select provider, status, last_sync_at, last_event_at from hq.integrations where workspace = $1 order by provider', [ws]),
+    q<{ id: string; title: string; description: string; priority: string }>(
+      `select id, title, description, priority from hq.tasks where workspace = $1 and status <> 'completed' and (priority in ('urgent','high') or status = 'needs_approval' or due_at < now())
+       order by case priority when 'urgent' then 0 when 'high' then 1 else 2 end, due_at nulls last limit 8`, [ws]),
+    q<{ department: string; n: number }>(`select department, count(*)::int as n from hq.tasks where workspace = $1 and completed_at >= $2::timestamptz and completed_at < $3::timestamptz group by department order by n desc`, [ws, p.from.toISOString(), p.to.toISOString()]),
+  ]);
+  const on = (x: Provider) => { const i = integ.find((r) => r.provider === x); return !!i && (i.status === 'connected' || !!i.last_sync_at || !!i.last_event_at); };
+  const line = (label: string, get: (m: Metrics) => number | null, fmt: (n: number) => string, good: Line['good'], source: string, need?: Provider, missing?: string): Line => {
+    if (need && !on(need)) return { label, value: 'Not connected', raw: null, prev: null, change: null, good, source, missing: `Connect ${source} to see this.` };
+    const raw = get(cur), before = get(prev);
+    return { label, value: raw === null ? 'No data' : fmt(raw), raw, prev: before, change: change(raw, before), good, source, ...(raw === null && missing ? { missing } : {}) };
+  };
+  const n = (v: number) => nf.format(v), pct = (v: number) => `${Math.round(v * 100)}%`;
+  const sections: ReportData['sections'] = [
+    { id: 'orders', title: 'Orders and sales', room: 'salla', lines: [
+      line('Orders', (m) => m.orders.total, n, 'up', 'Salla', 'salla'), line('Sales', (m) => m.orders.sales, sar, 'up', 'Salla', 'salla'),
+      line('Average order', (m) => m.orders.average, sar, 'up', 'Salla', 'salla'), line('Cancelled', (m) => m.orders.cancelled, n, 'down', 'Salla', 'salla'), line('Returned', (m) => m.orders.refunded, n, 'down', 'Salla', 'salla')] },
+    { id: 'support', title: 'Customer service', room: 'whatsapp', lines: [
+      line('Messages received', (m) => m.whatsapp.incoming, n, null, 'WhatsApp', 'whatsapp'), line('Conversations', (m) => m.whatsapp.conversations, n, null, 'WhatsApp', 'whatsapp'),
+      line('Response rate', (m) => m.whatsapp.rate, pct, 'up', 'WhatsApp', 'whatsapp'), line('Median response time', (m) => m.whatsapp.medianSeconds, (v) => duration(v), 'down', 'WhatsApp', 'whatsapp')] },
+    { id: 'content', title: 'Content', room: 'social', lines: [
+      line('Video views gained', (m) => m.tiktok.views, n, 'up', 'TikTok', 'tiktok', 'Views gained need two daily snapshots.'), line('Followers gained', (m) => m.tiktok.followerGain, n, 'up', 'TikTok', 'tiktok', 'Growth needs two daily snapshots.'),
+      line('Videos published', (m) => m.tiktok.published, n, 'up', 'TikTok', 'tiktok')] },
+    { id: 'operations', title: 'Operations', room: 'operations', lines: [
+      line('Tasks completed', (m) => m.tasks.completed, n, 'up', 'Task board'), line('Tasks created', (m) => m.tasks.created, n, null, 'Task board')] },
+  ];
+  if (kind !== 'daily') sections.push({ id: 'finance', title: 'Finance', room: 'finance', lines: [
+    line('Net revenue', (m) => m.orders.revenue, sar, 'up', 'Salla', 'salla'), line('Refunds', (m) => m.orders.refunds, sar, 'down', 'Salla', 'salla'),
+    line('Recorded expenses', (m) => (m.finance.entries ? m.finance.expenses : null), sar, 'down', 'Finance ledger', undefined, 'No expenses were recorded for this period.'),
+    line('Estimated net profit', (m) => m.finance.estimatedProfit, sar, 'up', 'Salla + finance ledger', undefined, 'Needs the cost of goods for this period.')] });
+
+  const priorities: string[] = [];
+  if (bl.approvals) priorities.push(`Decide ${bl.approvals} ${bl.approvals === 1 ? 'item' : 'items'} in Waiting for You.`);
+  if (bl.unanswered) priorities.push(`Answer ${bl.unanswered} waiting WhatsApp ${bl.unanswered === 1 ? 'conversation' : 'conversations'}; the longest has waited ${duration(bl.longestWaitSeconds)}.`);
+  if (bl.delayed) priorities.push(`Move ${bl.delayed} delayed ${bl.delayed === 1 ? 'order' : 'orders'} forward.`);
+  if (bl.overdue) priorities.push(`Clear ${bl.overdue} overdue ${bl.overdue === 1 ? 'task' : 'tasks'}.`);
+  for (const i of integ) if (i.status === 'error') priorities.unshift(`Restore the ${i.provider === 'salla' ? 'Salla' : i.provider === 'whatsapp' ? 'WhatsApp' : 'TikTok'} connection. Its numbers are out of date until then.`);
+  const achievements = [
+    ...sections.flatMap((s) => s.lines.filter((l) => l.change !== null && l.good && (l.good === 'up' ? l.change! >= 0.1 : l.change! <= -0.1) && (l.raw ?? 0) + (l.prev ?? 0) >= 5).map((l) => `${l.label} ${l.change! > 0 ? 'rose' : 'fell'} ${Math.abs(Math.round(l.change! * 100))}% to ${l.value}.`)),
+    ...wins.slice(0, 2).map((w) => `${w.department === 'it' ? 'IT' : w.department[0].toUpperCase() + w.department.slice(1)} completed ${w.n} ${w.n === 1 ? 'task' : 'tasks'}.`),
+  ].slice(0, 5);
+  return {
+    kind, partial, from: p.from.toISOString(), to: p.to.toISOString(), prevFrom: p.prevFrom.toISOString(), prevTo: p.prevTo.toISOString(), sections, backlog: bl,
+    issues: issues.map((i) => ({ title: i.title, detail: i.description, taskId: i.id, priority: i.priority })), achievements, priorities,
+    sources: integ.map((i) => ({ provider: i.provider, status: i.status, lastSync: i.provider === 'whatsapp' ? i.last_event_at ?? i.last_sync_at : i.last_sync_at })),
+  };
+}
+
+export async function saveReport(ws: Workspace, kind: MeetingKind, o: { complete?: boolean; at?: Date; ai?: boolean } = {}): Promise<string> {
+  const at = o.at ?? new Date();
+  const p = o.complete ? lastComplete(kind, at) : periodFor(kind, at);
+  const data = await buildReport(ws, kind, p, !o.complete);
+  const text = o.ai === false ? null : await narrate(data);
+  const r = await one<{ id: string }>(
+    `insert into hq.reports (workspace, kind, period_start, period_end, data, narrative, narrative_source) values ($1,$2,$3::timestamptz,$4::timestamptz,$5::text::jsonb,$6,$7)
+     on conflict (workspace, kind, period_start) do update set period_end = excluded.period_end, data = excluded.data, narrative = excluded.narrative, narrative_source = excluded.narrative_source, created_at = now() returning id`,
+    [ws, kind, p.from.toISOString(), p.to.toISOString(), JSON.stringify(data), text, text ? 'ai' : null]);
+  await publish(ws, 'meetings');
+  return r!.id;
+}
+
+/** Writes yesterday's, last week's and last month's reports once each has ended. */
+export async function dueReports(ws: Workspace, at = new Date()) {
+  for (const kind of ['daily', 'weekly', 'monthly'] as const) {
+    const p = lastComplete(kind, at);
+    const have = await one(`select 1 from hq.reports where workspace = $1 and kind = $2 and period_start = $3::timestamptz and (data->>'partial') = 'false'`, [ws, kind, p.from.toISOString()]);
+    if (!have) { await saveReport(ws, kind, { complete: true, at }); await audit(ws, 'operations', 'report.generated', kind); }
+  }
+}
