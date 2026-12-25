@@ -154,9 +154,9 @@ export const ACTIONS = {
   'whatsapp.partner': action('settings.manage', z.object({ on: z.boolean() }), async (s, i) => { liveOnly(s); const key = await setDeliveryKey('live', i.on); await audit('live', s.name, i.on ? 'whatsapp.partner.address' : 'whatsapp.partner.off', 'whatsapp'); return { key }; }),
   'whatsapp.import': action('settings.manage', z.object({}), async (s) => { liveOnly(s); await importPhoneApp('live'); await audit('live', s.name, 'whatsapp.import', 'whatsapp'); return { message: 'Asked. Keep the WhatsApp Business app open on the phone while the chats arrive.' }; }),
   'integration.disconnect': action('settings.manage', z.object({ provider }), async (s, i) => { liveOnly(s); await disconnect('live', i.provider); await audit('live', s.name, 'integration.disconnect', i.provider); }),
-  'integration.previous': action('settings.manage', z.object({ provider, keep: z.boolean() }), async (s, i) => {
+  'integration.previous': action('settings.manage', z.object({ provider, keep: z.boolean(), to: id }), async (s, i) => {
     liveOnly(s);
-    const r = await settlePrevious('live', i.provider, i.keep);
+    const r = await settlePrevious('live', i.provider, i.keep, i.to);
     if (!r) throw new HttpError(409, 'There is nothing to decide: only one account is connected.');
     await audit('live', s.name, i.keep ? 'integration.previous_kept' : 'integration.previous_erased', i.provider, r);
     // A failure is recorded and shown on the card; the decision itself is done.

@@ -81,9 +81,10 @@ export async function patchAccount(ws: Workspace, p: Provider, patch: Record<str
 
 export const readTokens = (row: IntegrationRow): Tokens | null => (row.tokens_enc ? open<Tokens>(row.tokens_enc) : null);
 
-export async function saveTokens(ws: Workspace, p: Provider, t: Tokens, scopes?: string) {
-  await q(`update hq.integrations set tokens_enc = $3, token_expires_at = $4::timestamptz, scopes = coalesce($5, scopes) where workspace = $1 and provider = $2`,
-    [ws, p, seal(t), t.expiresAt ? new Date(t.expiresAt).toISOString() : null, scopes ?? null]);
+/** `account` is given when the access comes from a new sign-in: what was known about the account before no longer holds. */
+export async function saveTokens(ws: Workspace, p: Provider, t: Tokens, scopes?: string, account?: Record<string, string>) {
+  await q(`update hq.integrations set tokens_enc = $3, token_expires_at = $4::timestamptz, scopes = coalesce($5, scopes), account = case when $6::text is null then account else $6::text::jsonb end where workspace = $1 and provider = $2`,
+    [ws, p, seal(t), t.expiresAt ? new Date(t.expiresAt).toISOString() : null, scopes ?? null, account ? JSON.stringify(account) : null]);
 }
 
 export async function markConnected(ws: Workspace, p: Provider, account?: Record<string, string>) {
@@ -117,7 +118,11 @@ const conflict = (p: Provider, h: Holder) => new ApiError(NAMES[p], 409, `This i
 export async function claim(ws: Workspace, p: Provider, a: Account) {
   const h = await holder(ws, p);
   if (h && h.id !== a.id) {
-    if (h.waiting?.id !== a.id) { await putSetting(ws, holderKey(p), { id: h.id, name: h.name, waiting: a }); await publish(ws, 'integrations'); }
+    if (h.waiting?.id !== a.id) { await putSetting(ws, holderKey(p), { id: h.id, name: h.name, waiting: a });
+      // Facts about the previous account (its ID, whether its chats were brought over) must not be taken for the new one.
+      await q('update hq.integrations set account = $3::text::jsonb where workspace = $1 and provider = $2', [ws, p, JSON.stringify(p === 'tiktok' ? { openId: a.id } : {})]);
+      await publish(ws, 'integrations');
+    }
     throw conflict(p, h);
   }
   if (!h || h.waiting || (a.name && a.name !== h.name)) await putSetting(ws, holderKey(p), { id: a.id, name: a.name || h?.name || '' });
@@ -128,12 +133,12 @@ export async function assertClaimed(ws: Workspace, p: Provider) {
 }
 
 const RECORDS: Record<Provider, string[]> = { salla: ['orders', 'products'], whatsapp: ['media', 'response_turns', 'messages', 'conversations', 'contacts'], tiktok: ['social_videos', 'social_snapshots'] };
-/** The owner's decision about the previous account's records. Messages that arrived meanwhile are then processed. */
-export async function settlePrevious(ws: Workspace, p: Provider, keep: boolean): Promise<{ from: string; to: string } | null> {
-  const h = await holder(ws, p);
-  if (!h?.waiting) return null;
-  const next = h.waiting;
-  await tx(async (d) => {
+/** The owner's decision about the previous account's records, valid only for the new account that was shown (`to`). Messages that arrived meanwhile are then processed. */
+export async function settlePrevious(ws: Workspace, p: Provider, keep: boolean, to: string): Promise<{ from: string; to: string } | null> {
+  const done = await tx(async (d) => {
+    const [row] = await d.q<{ value: Holder }>('select value from hq.settings where workspace = $1 and key = $2 for update', [ws, holderKey(p)]), h = row?.value, next = h?.waiting;
+    if (!next) return null;
+    if (next.id !== to) throw new ApiError(NAMES[p], 409, `The connected ${NAMES[p]} has changed since this was shown. Look at the names again, then choose.`);
     if (!keep) {
       for (const t of RECORDS[p]) await d.q(`delete from hq.${t} where workspace = $1`, [ws]);
       await d.q('delete from hq.tasks where workspace = $1 and source = $2', [ws, p]);
@@ -141,9 +146,10 @@ export async function settlePrevious(ws: Workspace, p: Provider, keep: boolean):
     await d.q(`update hq.integrations set cursor = '{}', last_error = null, last_error_at = null where workspace = $1 and provider = $2`, [ws, p]);
     await d.q(`update hq.settings set value = $3::text::jsonb, updated_at = now() where workspace = $1 and key = $2`, [ws, holderKey(p), JSON.stringify(next)]);
     await d.q(`update hq.webhook_events set status = 'failed', attempts = 0, next_attempt_at = now() where workspace = $1 and provider = $2 and status in ('failed','dead')`, [ws, p]);
+    return { from: h.name, to: next.name };
   });
-  await publish(ws, 'integrations', 'orders', 'products', 'whatsapp', 'social', 'employees');
-  return { from: h.name, to: next.name };
+  if (done) await publish(ws, 'integrations', 'orders', 'products', 'whatsapp', 'social', 'employees');
+  return done;
 }
 
 export async function disconnect(ws: Workspace, p: Provider) {

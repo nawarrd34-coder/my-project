@@ -3,7 +3,7 @@ import { audit, publish } from '../core/events';
 import { getSettings } from '../core/settings';
 import { STAGES, type OrderStage, type Workspace } from '../types';
 import { ApiError, apiFetch } from './http';
-import { assertClaimed, claim, credentials, disconnect, getIntegration, markConnected, markError, markSynced, readTokens, saveCursor, saveTokens } from './store';
+import { assertClaimed, claim, credentials, disconnect, holder, getIntegration, markConnected, markError, markSynced, readTokens, saveCursor, saveTokens } from './store';
 
 /*
  * Salla Merchant API. Docs: https://docs.salla.dev/421118m0 (authorization), /421119m0 (webhooks),
@@ -140,12 +140,12 @@ export function expiry(v: unknown): number {
   const n = Number(v);
   return n > 1e9 ? n * 1000 : Date.now() + (n > 0 ? n : 14 * 86_400) * 1000;
 }
-const keep = (ws: Workspace, t: TokenResponse) =>
-  saveTokens(ws, 'salla', { access: t.access_token, refresh: t.refresh_token, expiresAt: expiry(t.expires_in ?? t.expires) }, t.scope);
+const keep = (ws: Workspace, t: TokenResponse, account?: Record<string, string>) =>
+  saveTokens(ws, 'salla', { access: t.access_token, refresh: t.refresh_token, expiresAt: expiry(t.expires_in ?? t.expires) }, t.scope, account);
 
 export async function exchangeCode(ws: Workspace, code: string, redirect: string) {
   const c = credentials(await getIntegration(ws, 'salla'));
-  await keep(ws, await tokenRequest({ grant_type: 'authorization_code', client_id: c.clientId, client_secret: c.clientSecret, code, redirect_uri: redirect, scope: SALLA_SCOPES }));
+  await keep(ws, await tokenRequest({ grant_type: 'authorization_code', client_id: c.clientId, client_secret: c.clientSecret, code, redirect_uri: redirect, scope: SALLA_SCOPES }), {});
   await testSalla(ws);
 }
 
@@ -202,6 +202,17 @@ export async function testSalla(ws: Workspace) {
   await markConnected(ws, 'salla', { ...prev, merchant: String(d.id), ...(d.name ? { name: String(d.name) } : {}), ...(d.domain ? { domain: String(d.domain) } : {}) });
 }
 
+/** The store our access belongs to. Throws while it is unknown, or while its records may not be stored yet. */
+async function ready(ws: Workspace): Promise<string> {
+  if (!(await getIntegration(ws, 'salla')).account.merchant) await testSalla(ws);
+  await assertClaimed(ws, 'salla');
+  return (await getIntegration(ws, 'salla')).account.merchant;
+}
+/** Checked after every answer and before using it: the owner may connect another store while a request is on its way. */
+async function same(ws: Workspace, merchant: string) {
+  if ((await getIntegration(ws, 'salla')).account.merchant !== merchant) throw new ApiError('Salla', 409, 'The connected Salla store was changed. Reading starts again with the new one.');
+}
+
 /* ---------- synchronisation ---------- */
 interface Page { data?: unknown[]; pagination?: { currentPage?: number; totalPages?: number } }
 
@@ -220,19 +231,20 @@ export async function syncSalla(ws: Workspace, budgetMs = 40_000): Promise<{ ord
   const started = Date.now();
   const left = () => budgetMs - (Date.now() - started);
   const set = await getSettings(ws);
-  const cur = (await getIntegration(ws, 'salla')).cursor as Cursor;
-  const orders = new Set<string>(); let products = 0;
+  const orders = new Set<string>(); let products = 0, merchant = '';
   /** False when time ran out before the last page. */
   const window = async (from: string, to: string, finish: boolean) => {
     for (let page = 1; ; page++) {
       const asked = new Date(), r = await call<Page>(ws, `/orders?page=${page}&per_page=30&from_date=${from}&to_date=${to}`);
+      await same(ws, merchant);
       for (const raw of r.data ?? []) { const o = parseOrder(raw); if (o) { await upsertOrder(ws, o, set.stageOverrides, undefined, asked); orders.add(o.id); } }
       if (!r.data?.length || page >= (r.pagination?.totalPages ?? page)) return true;
       if (!finish && left() < 8000) return false;
     }
   };
   try {
-    if ((await getIntegration(ws, 'salla')).account.merchant) await assertClaimed(ws, 'salla'); else await testSalla(ws);
+    merchant = await ready(ws);
+    const cur = (await getIntegration(ws, 'salla')).cursor as Cursor;
     const tomorrow = ymd(Date.now() + DAY), recent = ymd(Date.now() - 3 * DAY), first = ymd(Date.now() - set.historyDays * DAY);
     await window(recent, tomorrow, true);
     if (!cur.from || cur.from > first) { cur.from = first; cur.upTo ??= recent; cur.backfillDone = false; } // first run, or more history was asked for
@@ -250,6 +262,7 @@ export async function syncSalla(ws: Workspace, budgetMs = 40_000): Promise<{ ord
       const seen: string[] = [];
       for (let p = 1; ; p++) {
         const r = await call<Page>(ws, `/products?page=${p}&per_page=50`);
+        await same(ws, merchant);
         for (const raw of r.data ?? []) { const x = parseProduct(raw); if (x) { await upsertProduct(ws, x); seen.push(x.id); products++; } }
         if (!r.data?.length || p >= (r.pagination?.totalPages ?? p)) {
           // The whole list was read, so anything else was deleted in the store.
@@ -269,22 +282,27 @@ export async function syncSalla(ws: Workspace, budgetMs = 40_000): Promise<{ ord
 }
 
 export async function refreshOrder(ws: Workspace, id: string) {
-  const asked = new Date();
+  const merchant = await ready(ws), asked = new Date();
   try {
     const r = await call<{ data?: unknown }>(ws, `/orders/${encodeURIComponent(id)}`);
+    await same(ws, merchant);
     const o = parseOrder(r.data);
     if (o) await upsertOrder(ws, o, undefined, undefined, asked);
   } catch (e) {
     if (!(e instanceof ApiError && e.status === 404)) throw e;
+    await same(ws, merchant);
     await q('delete from hq.orders where workspace = $1 and id = $2', [ws, id]); // deleted in the store
   }
 }
 async function refreshProduct(ws: Workspace, id: string) {
+  const merchant = await ready(ws);
   try {
     const p = parseProduct((await call<{ data?: unknown }>(ws, `/products/${encodeURIComponent(id)}`)).data);
+    await same(ws, merchant);
     if (p) await upsertProduct(ws, p);
   } catch (e) {
     if (!(e instanceof ApiError && e.status === 404)) throw e;
+    await same(ws, merchant);
     await q('delete from hq.products where workspace = $1 and id = $2', [ws, id]);
   }
 }
@@ -297,6 +315,7 @@ export async function updateOrderStatus(ws: Workspace, id: string, slug: string)
     await publish(ws, 'orders');
     return 'Demo order updated. Nothing was sent to Salla.';
   }
+  await ready(ws);
   await call(ws, `/orders/${encodeURIComponent(id)}/status`, { method: 'POST', body: JSON.stringify({ slug }) });
   await refreshOrder(ws, id);
   await publish(ws, 'orders');
@@ -306,7 +325,8 @@ export async function updateOrderStatus(ws: Workspace, id: string, slug: string)
 /* ---------- webhooks ---------- */
 export async function handleSallaEvent(ws: Workspace, p: Json): Promise<void> {
   const event = str(p.event) ?? '', data = obj(p.data), merchant = str(p.merchant), row = await getIntegration(ws, 'salla'), known = row.account.merchant;
-  if (known && merchant && known !== merchant) { // another store that installed the same app
+  const mine = known ?? (ws === 'live' ? (await holder(ws, 'salla'))?.waiting?.id : undefined);
+  if (mine && merchant && mine !== merchant) { // another store that installed the same app
     if (event === 'app.store.authorize') await audit(ws, 'Salla', 'integration.other_store', merchant);
     return;
   }
@@ -314,12 +334,12 @@ export async function handleSallaEvent(ws: Workspace, p: Json): Promise<void> {
     // "Easy mode": Salla delivers the tokens here instead of through the browser redirect.
     const access = str(data.access_token);
     if (!access) throw new Error('app.store.authorize arrived without a token');
-    await saveTokens(ws, 'salla', { access, refresh: str(data.refresh_token) ?? undefined, expiresAt: expiry(data.expires) }, str(data.scope) ?? undefined);
+    await saveTokens(ws, 'salla', { access, refresh: str(data.refresh_token) ?? undefined, expiresAt: expiry(data.expires) }, str(data.scope) ?? undefined, {});
     // The access is saved and works once: an error here must not make this event run again later with outdated access.
     await testSalla(ws).catch((e) => markError(ws, 'salla', e instanceof Error ? e.message : 'The connection failed.'));
     return;
   }
-  if (event === 'app.uninstalled') { await disconnect(ws, 'salla'); return; }
+  if (event === 'app.uninstalled') { if (mine) await disconnect(ws, 'salla'); return; }
   if (ws === 'live' && !(known && row.tokens_enc)) return; // not connected: the first synchronisation reads everything
   if (event.startsWith('order.')) {
     const nested = obj(data.order), id = str(nested.id) ?? str(data.id), at = sallaDate(p.created_at);

@@ -19,18 +19,18 @@ export const missingScopes = (granted: string) => TIKTOK_SCOPES.filter((s) => !g
 export const authorizeUrl = (clientKey: string, redirect: string, state: string) =>
   `${AUTH()}/v2/auth/authorize/?${new URLSearchParams({ client_key: clientKey, response_type: 'code', scope: TIKTOK_SCOPES.map((s) => s.scope).join(','), redirect_uri: redirect, state })}`;
 
-interface TokenResponse { access_token?: string; refresh_token?: string; expires_in?: number; scope?: string; error?: string; error_description?: string }
-async function tokenRequest(ws: Workspace, body: Record<string, string>) {
+interface TokenResponse { open_id?: string; access_token?: string; refresh_token?: string; expires_in?: number; scope?: string; error?: string; error_description?: string }
+async function tokenRequest(ws: Workspace, body: Record<string, string>, fresh = false) {
   const c = credentials(await getIntegration(ws, 'tiktok'));
   const { data } = await apiFetch<TokenResponse>('TikTok', `${API()}/v2/oauth/token/`, {
     method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ client_key: c.clientKey, client_secret: c.clientSecret, ...body }),
   });
   if (!data.access_token) throw new ApiError('TikTok', 401, `TikTok refused the sign-in: ${data.error_description ?? data.error ?? 'no details given'}`);
-  await saveTokens(ws, 'tiktok', { access: data.access_token, refresh: data.refresh_token ?? body.refresh_token, expiresAt: Date.now() + (data.expires_in ?? 86400) * 1000 }, data.scope);
+  await saveTokens(ws, 'tiktok', { access: data.access_token, refresh: data.refresh_token ?? body.refresh_token, expiresAt: Date.now() + (data.expires_in ?? 86400) * 1000 }, data.scope, fresh ? (data.open_id ? { openId: data.open_id } : {}) : undefined);
   return data.access_token;
 }
 export async function exchangeCode(ws: Workspace, code: string, redirect: string) {
-  await tokenRequest(ws, { grant_type: 'authorization_code', code, redirect_uri: redirect });
+  await tokenRequest(ws, { grant_type: 'authorization_code', code, redirect_uri: redirect }, true);
   await markConnected(ws, 'tiktok');
 }
 
@@ -72,20 +72,28 @@ export async function syncTiktok(ws: Workspace): Promise<{ videos: number }> {
   try {
     const row = await getIntegration(ws, 'tiktok');
     const has = (s: string) => row.scopes.split(/[ ,]+/).includes(s);
+    /** Whose access this is. TikTok says so at every sign-in; without it nothing is read, because it could be anyone's. */
+    let openId = row.account.openId;
+    const same = async () => { if ((await getIntegration(ws, 'tiktok')).account.openId !== openId) throw new ApiError('TikTok', 409, 'The connected TikTok account was changed. Reading starts again with the new one.'); };
     let followers: number | null = null, likes: number | null = null, count: number | null = null, views: number | null = null, n = 0;
     if (has('user.info.basic') || has('user.info.stats')) {
       const fields = [...(has('user.info.basic') ? ['open_id', 'display_name', 'avatar_url'] : []), ...(has('user.info.stats') ? ['follower_count', 'likes_count', 'video_count'] : [])];
       const { user } = await call<{ user: Record<string, unknown> }>(ws, `/v2/user/info/?fields=${fields.join(',')}`);
-      if (user.open_id) await claim(ws, 'tiktok', { id: String(user.open_id), name: String(user.display_name ?? '') });
+      if (openId) await same();
+      if (user.open_id) openId = String(user.open_id);
+      if (openId) await claim(ws, 'tiktok', { id: openId, name: String(user.display_name ?? '') });
       if (has('user.info.stats')) { followers = Number(user.follower_count); likes = Number(user.likes_count); count = Number(user.video_count); }
-      await markConnected(ws, 'tiktok', { name: String(user.display_name ?? '') });
+      if (openId) await markConnected(ws, 'tiktok', { openId, name: String(user.display_name ?? '') });
     }
+    if (!openId) throw new ApiError('TikTok', 401, 'TikTok did not say which account this is. Connect the account again.');
+    await claim(ws, 'tiktok', { id: openId, name: '' });
     if (has('video.list')) {
       let cursor: number | undefined, more = true; views = 0;
       for (let p = 0; p < 15 && more; p++) {
         const r = await call<{ videos?: Record<string, unknown>[]; cursor?: number; has_more?: boolean }>(ws,
           '/v2/video/list/?fields=id,title,video_description,cover_image_url,share_url,create_time,view_count,like_count,comment_count,share_count',
           { method: 'POST', body: JSON.stringify({ max_count: 20, ...(cursor ? { cursor } : {}) }) });
+        await same();
         for (const v of r.videos ?? []) {
           const x = { id: String(v.id), title: String(v.title || v.video_description || '') || null, url: v.share_url ? String(v.share_url) : null, cover: v.cover_image_url ? String(v.cover_image_url) : null,
             createdAt: new Date(Number(v.create_time) * 1000), views: Number(v.view_count) || 0, likes: Number(v.like_count) || 0, comments: Number(v.comment_count) || 0, shares: Number(v.share_count) || 0 };

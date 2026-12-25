@@ -12,7 +12,7 @@ if (process.env.HQ_TEST_DATABASE_URL) process.env.DATABASE_URL = process.env.HQ_
 /* ---- stand-ins for the three platforms, following their documented responses ---- */
 const fake = {
   orders: new Map<string, Record<string, unknown>>(), salla: { access: 'a1', refresh: 'r1', n: 1, refreshes: 0, reuse: 0, limitOnce: false, store: { id: 777, name: 'Test store' }, storeInfo: true, writes: [] as { path: string; body: string }[] },
-  sent: [] as Record<string, unknown>[], tiktokScopes: 'user.info.basic,video.list', tiktokUser: 'youth', next: '', windows: [] as string[],
+  sent: [] as Record<string, unknown>[], tiktokScopes: 'user.info.basic,video.list', tiktokUser: 'youth', onOrders: null as null | (() => Promise<void>), next: '', windows: [] as string[],
   templates: [] as Record<string, unknown>[], subscribed: false, number: {} as Record<string, unknown>, synced: [] as string[], media: new Map<string, { bytes: Buffer; mime: string; size?: number }>(),
   claude: { mode: 'ok' as 'ok' | 'bad key' | 'refusal', asked: [] as { system: string; messages: { content: unknown }[]; model: string }[] },
 };
@@ -36,6 +36,7 @@ const server = createServer(async (req, res) => {
     const path = u.pathname.slice(6);
     if (path === '/store/info') return fake.salla.storeInfo ? json(200, { data: { ...fake.salla.store, domain: 'test.salla.sa' } }) : json(403, { error: { message: 'scope' } });
     if (path === '/orders') {
+      if (fake.onOrders) await fake.onOrders();
       // As documented: filtered by the day an order was placed, and a page is empty unless the pages before it were just read.
       const from = u.searchParams.get('from_date')!, to = u.searchParams.get('to_date')!, page = Number(u.searchParams.get('page')), per = Number(u.searchParams.get('per_page'));
       const all = [...fake.orders.values()].filter((o) => { const d = (o.date as { date: string }).date.slice(0, 10); return d >= from && d <= to; }), key = `${from} ${to}`;
@@ -64,7 +65,7 @@ const server = createServer(async (req, res) => {
     if (/\/m\d+$/.test(u.pathname)) return json(400, { error: { message: 'Media not found', code: 100 } });
     return json(200, { display_phone_number: '+966 50', verified_name: 'YouthStudio', quality_rating: 'GREEN', ...fake.number });
   }
-  if (u.pathname === '/v2/oauth/token/') return json(200, { access_token: 'tt', refresh_token: 'ttr', expires_in: 86400, scope: fake.tiktokScopes });
+  if (u.pathname === '/v2/oauth/token/') return json(200, { access_token: 'tt', refresh_token: 'ttr', expires_in: 86400, scope: fake.tiktokScopes, open_id: fake.tiktokUser });
   if (u.pathname === '/v2/user/info/') return json(200, { data: { user: { open_id: fake.tiktokUser, display_name: fake.tiktokUser } }, error: { code: 'ok' } });
   if (u.pathname === '/v2/video/list/') return json(200, { data: { videos: Array.from({ length: 8 }, (_, i) => ({ id: `v${i}`, title: `Video ${i}`, create_time: Math.floor(Date.now() / 1000) - i * 86400, view_count: i === 1 ? 9000 : 1000 + i, like_count: 50, comment_count: 5, share_count: 5 })), has_more: false }, error: { code: 'ok' } });
   if (u.pathname === '/anthropic/v1/messages') {
@@ -698,7 +699,9 @@ test('every employee has a place for every state, and walks along the halls', ()
 /* ---- moving from a test account to the real one. These erase what the tests above collected, so they come last. ---- */
 const count = async (t: string, where = 'true') => (await m.db.q<{ n: number }>(`select count(*)::int as n from hq.${t} where workspace = 'live' and ${where}`))[0].n;
 const integ = (p: 'salla' | 'whatsapp' | 'tiktok') => m.store.getIntegration('live', p);
-const asked = async (p: string) => (await m.views.settingsView(owner, 'http://x')).integrations.find((i) => i.provider === p)!.previous;
+const previous = async (p: string) => (await m.views.settingsView(owner, 'http://x')).integrations.find((i) => i.provider === p)!.previous;
+const asked = async (p: string) => { const v = await previous(p); return v && { from: v.from, to: v.to }; };
+const settle = async (p: string, keep: boolean) => act('integration.previous', { provider: p, keep, to: (await previous(p))?.id ?? 'none' });
 
 test('Salla: another store that installs the same app cannot replace the connected one', async () => {
   const before = (await integ('salla')).tokens_enc;
@@ -723,8 +726,18 @@ test('Salla: orders of a test store are never mixed with the real store; the own
   assert.equal(await count('orders'), old); assert.equal(fake.windows.length, reads, 'nothing was read');
   assert.deepEqual(await asked('salla'), { from: 'Test store', to: 'Real store' });
 
-  await assert.rejects(act('integration.previous', { provider: 'whatsapp', keep: false }), /nothing to decide/i);
-  await act('integration.previous', { provider: 'salla', keep: false });
+  await assert.rejects(settle('whatsapp', false), /nothing to decide/i);
+  // While the choice is open: no change reaches the new store, a third store cannot step in, and the answer counts only for the store that was shown.
+  const writes = fake.salla.writes.length, tokens = (await integ('salla')).tokens_enc;
+  await assert.rejects(m.salla.updateOrderStatus('live', '7', 'canceled'), /Test store/);
+  await deliver('salla', { event: 'order.updated', merchant: 777, created_at: 'x', data: { id: 7 } });
+  await deliver('salla', { event: 'app.store.authorize', merchant: 31337, data: { access_token: 'theirs', refresh_token: 'theirs', expires: 1 } });
+  await deliver('salla', { event: 'app.uninstalled', merchant: 777, data: {} });
+  assert.deepEqual([fake.salla.writes.length, (await integ('salla')).tokens_enc === tokens, await count('orders')], [writes, true, old]);
+  await assert.rejects(act('integration.previous', { provider: 'salla', keep: false, to: '31337' }), /changed/);
+  assert.equal(await count('orders'), old);
+  // The store cannot be reached right after the choice: it is identified again before anything is read.
+  await settle('salla', false);
   assert.equal((await integ('salla')).status, 'connected', 'checked straight away');
   assert.deepEqual([await count('orders'), await count('products'), await count('tasks', `source = 'salla'`), await asked('salla')], [0, 0, 0, null]);
   assert.ok(await count('conversations') > 0, 'only this platform is erased');
@@ -750,7 +763,7 @@ test('WhatsApp: chats of a test number are kept apart from a new number, and its
   assert.deepEqual([await count('conversations'), fake.sent.length], [old, sent]);
   assert.ok(await asked('whatsapp'));
 
-  await act('integration.previous', { provider: 'whatsapp', keep: false });
+  await settle('whatsapp', false);
   assert.equal((await integ('whatsapp')).status, 'connected', 'checked straight away');
   await m.db.q(`update hq.webhook_events set received_at = now() - interval '1 minute' where status = 'failed'`);
   await m.db.q('delete from hq.leases'); await m.tick.tick('live');
@@ -763,7 +776,46 @@ test('TikTok: videos of another account are kept apart, and can be kept together
   fake.tiktokUser = 'real';
   await assert.rejects(m.tiktok.syncTiktok('live'), /youth/);
   assert.deepEqual(await asked('tiktok'), { from: 'youth', to: 'real' });
-  await act('integration.previous', { provider: 'tiktok', keep: true });
+  await settle('tiktok', true);
   await m.tiktok.syncTiktok('live');
   assert.equal(await count('social_videos'), old); assert.equal(await asked('tiktok'), null);
+});
+
+test('Salla: connecting another store over a connected one never touches the old records with the new access', async () => {
+  const [a] = await m.db.q<{ id: string }>(`select id from hq.orders where workspace = 'live'`);
+  fake.salla.store = { id: 999, name: 'Third store' }; fake.orders.clear(); // the new store does not know the old order
+  await assert.rejects(m.salla.exchangeCode('live', 'code', 'http://x/cb'), /Real store/);
+  await deliver('salla', { event: 'order.updated', merchant: 888, created_at: 'y', data: { id: Number(a.id) } });
+  await assert.rejects(m.salla.refreshOrder('live', a.id), /Real store/);
+  assert.equal(await count('orders'), 1);
+  // Decided, but the check that follows fails: the next run must still find out which store this is.
+  const access = fake.salla.access; fake.salla.access = 'down'; fake.salla.refresh = 'down';
+  await settle('salla', true); assert.equal((await integ('salla')).account.merchant, undefined);
+  fake.salla.access = access;
+  await m.salla.syncSalla('live'); assert.equal((await integ('salla')).account.merchant, '999');
+});
+
+test('Salla: a synchronisation that is running when the store changes stores nothing of the new one', async () => {
+  fake.orders.clear(); for (let i = 7000; i < 7040; i++) fake.orders.set(String(i), order(i, 'under_review', 1));
+  const n = await count('orders'); fake.onOrders = async () => { fake.onOrders = null; await m.store.saveTokens('live', 'salla', { access: fake.salla.access }, undefined, {}); };
+  await assert.rejects(m.salla.syncSalla('live'), /changed/);
+  assert.equal(await count('orders'), n);
+});
+
+test('WhatsApp: what was noted about the previous number does not carry over', async () => {
+  await m.store.patchAccount('live', 'whatsapp', { importAsked: 'yes' });
+  await m.store.saveCredentials('live', 'whatsapp', { phoneNumberId: '100' });
+  await assert.rejects(m.whatsapp.testWhatsapp('live'), /still holds/);
+  await settle('whatsapp', true);
+  assert.equal((await integ('whatsapp')).account.importAsked, undefined);
+});
+
+test('TikTok: the account is known even when the profile permission was not granted', async () => {
+  fake.tiktokScopes = 'video.list'; fake.tiktokUser = 'other';
+  const old = await count('social_videos'); await m.db.q(`update hq.social_videos set synced_at = '2020-01-01'`);
+  await m.tiktok.exchangeCode('live', 'c', 'http://x');
+  await assert.rejects(m.tiktok.syncTiktok('live'), /real/);
+  assert.equal(await count('social_videos', `synced_at < '2021-01-01'`), old, 'nothing was read');
+  await settle('tiktok', false); assert.equal(await count('social_videos', `synced_at < '2021-01-01'`), 0);
+  assert.equal((await integ('tiktok')).status, 'connected');
 });

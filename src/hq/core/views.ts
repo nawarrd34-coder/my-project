@@ -212,13 +212,13 @@ export async function settingsView(s: Session, origin: string) {
     q('select actor, action, target, at from hq.audit_log where workspace = $1 order by at desc limit 60', [ws]),
     one<{ value: AiHealth }>(`select value from hq.settings where workspace = 'live' and key = 'ai'`),
   ]);
-  const held = await q<{ key: string; value: { name: string; waiting?: { name: string } } }>(`select key, value from hq.settings where workspace = $1 and key like 'holder:%'`, [ws]);
+  const held = await q<{ key: string; value: { name: string; waiting?: { id: string; name: string } } }>(`select key, value from hq.settings where workspace = $1 and key like 'holder:%'`, [ws]);
   return {
     settings: set, users, employees: emps, audit, aiReady: aiReady(), aiHealth: ai?.value ?? null, origin,
     integrations: rows.map((r) => {
       const c = credentials(r), h = held.find((x) => x.key === `holder:${r.provider}`)?.value;
       return {
-        previous: h?.waiting ? { from: h.name, to: h.waiting.name } : null,
+        previous: h?.waiting ? { from: h.name, to: h.waiting.name, id: h.waiting.id } : null,
         ...viewIntegration(r, ws), webhooks: r.account.webhooks ?? null, phoneApp: r.account.phoneApp ?? null, partner: !!c.deliveryKey, importAsked: r.account.importAsked ?? null, importProgress: r.account.importProgress ?? null, historyDone: r.provider === 'salla' ? (r.cursor as { backfillDone?: boolean }).backfillDone ?? false : null, missing: ws === 'live' ? missingCredentials(r) : [], scopes: r.scopes, missingScopes: r.provider === 'tiktok' && r.connected_at && ws === 'live' ? missingScopes(r.scopes) : [], tokenExpires: r.token_expires_at,
         // Secrets are write-only: the browser learns whether one is set, never its value.
         fields: CREDENTIAL_FIELDS[r.provider].map((f) => ({ key: f.key, label: f.label, hint: f.hint, secret: f.secret, set: !!c[f.key], fromEnv: !!process.env[f.env]?.trim(), env: f.env, value: f.secret ? null : c[f.key] ?? null })),
