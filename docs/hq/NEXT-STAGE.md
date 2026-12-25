@@ -213,7 +213,7 @@ A stage is finished when every line passes. If one fails, we stop, fix it, and r
 2. In **API Setup** press **Create a WhatsApp Business account**. **Do not select an existing account, and do not add your own number.** Under **From**, use the test number Meta offers.
 3. Under **To**, add the phone of one person in the team.
 4. In Business Settings create a system user. Give it the new app and the new test account only, and a token for **60 days** with the two permissions above.
-5. Webhook: `https://TEST-ADDRESS/api/webhooks/whatsapp?x-vercel-protection-bypass=META-KEY`, your verify token, field `messages`. Meta says some notices are only sent when the app is in **Live** mode.
+5. Webhook: `https://TEST-ADDRESS/api/webhooks/whatsapp?x-vercel-protection-bypass=META-KEY`, your verify token, fields `messages` and `account_update`. Meta says some notices are only sent when the app is in **Live** mode.
 
 | Do | Expect |
 |---|---|
