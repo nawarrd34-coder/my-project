@@ -194,4 +194,21 @@ alter table hq.media enable row level security;
 alter table hq.login_attempts enable row level security;
 `,
   },
+  {
+    id: '003_phone_app_contacts',
+    sql: `
+-- Address book of the WhatsApp Business phone app, sent by Meta when a number is used in both places. Only gives names to conversations.
+create table hq.contacts (workspace text not null, id text not null, phone text, user_id text, name text not null, primary key (workspace, id));
+create index on hq.contacts (workspace, phone);
+create index on hq.contacts (workspace, user_id);
+alter table hq.contacts enable row level security;
+`,
+  },
+  {
+    id: '004_one_running_meeting',
+    sql: `
+update hq.meetings m set status = 'done', ended_at = now() where status = 'running' and exists (select 1 from hq.meetings n where n.workspace = m.workspace and n.status = 'running' and (n.started_at, n.id) > (m.started_at, m.id));
+create unique index meetings_one_running on hq.meetings (workspace) where status = 'running';
+`,
+  },
 ];

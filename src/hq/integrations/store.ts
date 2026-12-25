@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { one, q } from '../db/client';
 import { open, seal } from '../core/crypto';
 import { publish } from '../core/events';
@@ -46,11 +47,13 @@ export function credentials(row: IntegrationRow): Record<string, string> {
     const v = process.env[f.env]?.trim() || saved[f.key];
     if (v) out[f.key] = v;
   }
+  if (row.provider === 'whatsapp' && saved.deliveryKey) out.deliveryKey = saved.deliveryKey;
   return out;
 }
+/** Through a partner, messages are signed with the partner's app secret, which we never get: the secret address takes its place. */
 export const missingCredentials = (row: IntegrationRow) => {
   const c = credentials(row);
-  return CREDENTIAL_FIELDS[row.provider].filter((f) => !c[f.key]).map((f) => f.label);
+  return CREDENTIAL_FIELDS[row.provider].filter((f) => !c[f.key] && !(f.key === 'appSecret' && c.deliveryKey)).map((f) => f.label);
 };
 
 export async function saveCredentials(ws: Workspace, p: Provider, input: Record<string, string>) {
@@ -58,6 +61,19 @@ export async function saveCredentials(ws: Workspace, p: Provider, input: Record<
   const saved = row.credentials_enc ? open<Record<string, string>>(row.credentials_enc) : {};
   for (const f of CREDENTIAL_FIELDS[p]) if (input[f.key]?.trim()) saved[f.key] = input[f.key].trim();
   await q(`update hq.integrations set credentials_enc = $3, status = case when status = 'not_configured' then 'configured' else status end where workspace = $1 and provider = $2`, [ws, p, seal(saved)]);
+  await publish(ws, 'integrations');
+}
+
+/** Turns the partner connection on (with a new secret address each time) or off. The key is returned once and kept encrypted. */
+export async function setDeliveryKey(ws: Workspace, on: boolean): Promise<string | null> {
+  const row = await getIntegration(ws, 'whatsapp'), saved = row.credentials_enc ? open<Record<string, string>>(row.credentials_enc) : {};
+  if (on) saved.deliveryKey = randomBytes(32).toString('base64url'); else delete saved.deliveryKey;
+  await q(`update hq.integrations set credentials_enc = $2 where workspace = $1 and provider = 'whatsapp'`, [ws, seal(saved)]);
+  await publish(ws, 'integrations');
+  return saved.deliveryKey ?? null;
+}
+export async function patchAccount(ws: Workspace, p: Provider, patch: Record<string, string>) {
+  await q('update hq.integrations set account = account || $3::text::jsonb where workspace = $1 and provider = $2', [ws, p, JSON.stringify(patch)]);
   await publish(ws, 'integrations');
 }
 

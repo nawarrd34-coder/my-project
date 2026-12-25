@@ -40,7 +40,7 @@ function Integration({ i, origin }: { i: Integ; origin: string }) {
       <Form label="Save details" kind="soft" onSave={async (v) => { const r = await act('integration.save', { provider: p, values: v }); if (r !== undefined) toast('ok', 'Saved, encrypted.'); return r; }}>
         <div className="hq-grid">{i.fields.map((f) => <Field key={f.key} label={f.label} hint={f.fromEnv ? `Set by ${f.env} on the server` : f.hint}><input name={f.key} type={f.secret ? 'password' : 'text'} autoComplete="off" disabled={f.fromEnv} placeholder={f.set ? (f.value ?? 'Saved. Type to replace') : 'Not set'} /></Field>)}</div></Form>
       {p === 'salla' && <><Copy label="Callback URL" value={`${origin}/api/hq/oauth/salla/callback`} /><Copy label="Webhook URL" value={`${origin}/api/webhooks/salla`} /><p className="hq-copy dim">In Salla Partners choose the scopes Orders (read and write), Products (read) and offline access, set the webhook security strategy to Signature, and subscribe to every event that begins with order. and every one that begins with product., plus app.store.authorize and app.uninstalled.</p>{on && !i.historyDone && <p className="hq-copy warn">Older orders are still loading. This takes several minutes for a busy store.</p>}</>}
-      {p === 'whatsapp' && <><Copy label="Webhook URL" value={`${origin}/api/webhooks/whatsapp`} /><p className="hq-copy dim">In the Meta app open WhatsApp &gt; Configuration, enter this URL with your verify token, and subscribe to messages. If the number is also used in the WhatsApp Business phone app, add smb_message_echoes and history.</p>{i.webhooks === 'missing' && <p className="hq-copy bad">Meta is not sending this account’s messages to the app. Check that the token has whatsapp_business_management, then connect again.</p>}{on && i.webhooks !== 'subscribed' && i.webhooks !== 'missing' && <p className="hq-copy warn">Add the WhatsApp Business Account ID and press Test connection, so message delivery is switched on.</p>}{on && !i.lastEvent && <p className="hq-copy warn">No message has arrived yet. Send one to the number to prove delivery works.</p>}</>}
+      {p === 'whatsapp' && <WhatsappSetup i={i} on={on} origin={origin} />}
       {p === 'tiktok' && <><Copy label="Redirect URI" value={`${origin}/api/hq/oauth/tiktok/callback`} /><p className="hq-copy dim">The TikTok app needs Login Kit with user.info.basic, user.info.stats and video.list. For your own account, create a Sandbox in the TikTok developer portal and add the account as a target user: that works without a review. A production app is reviewed by TikTok first. TikTok gives no access to comment texts, messages, daily views or audience details.</p></>}
       <div className="hq-row wrap">
         {oauth && <a className={`hq-btn main ${i.missing.filter((m) => m !== 'Webhook secret').length ? 'off' : ''}`} aria-disabled={i.missing.filter((m) => m !== 'Webhook secret').length > 0} href={i.missing.filter((m) => m !== 'Webhook secret').length ? undefined : `/api/hq/oauth/${p}/start`}>{on ? 'Connect again' : `Connect ${TITLE[p]}`}</a>}
@@ -49,6 +49,28 @@ function Integration({ i, origin }: { i: Integ; origin: string }) {
       </div>
     </Card>
   );
+}
+
+/** Two ways in: our own Meta app (a number that lives only here), or a Meta partner (a number that stays in the phone app). */
+function WhatsappSetup({ i, on, origin }: { i: Integ; on: boolean; origin: string }) {
+  const { act, toast } = useHq(), url = `${origin}/api/webhooks/whatsapp`, [key, setKey] = useState<string | null>(null), n = Number(i.importProgress);
+  const partner = async (v: boolean) => { const r = await act<{ key: string | null }>('whatsapp.partner', { on: v }); if (r) { setKey(r.key); toast('ok', v ? 'Copy the new address now. It is shown once.' : 'Only messages signed by your own Meta app are accepted now.'); } };
+  return <>
+    <Tabs label="How the number is used" value={i.partner ? 'partner' : 'own'} set={(v) => { if ((v === 'partner') !== i.partner) void partner(v === 'partner'); }} items={[{ id: 'own', label: 'Only in the headquarters' }, { id: 'partner', label: 'Also in the phone app' }]} />
+    {i.partner ? <>
+      <p className="hq-copy">The number stays in the WhatsApp Business phone app and is connected through a Meta partner. The partner needs the address below and your verify token, and sets them for this number only. The app secret can stay empty.</p>
+      {key ? <Copy label="Secret address for the partner" value={`${url}/${key}`} /> : <div className="hq-row wrap"><span className="hq-copy dim">The secret address is saved and not shown again.</span><Btn small run={() => partner(true)}>Make a new address</Btn></div>}
+      <p className="hq-copy dim">Ask the partner to subscribe to messages, smb_message_echoes, smb_app_state_sync and history.</p>
+    </> : <><Copy label="Webhook URL" value={url} /><p className="hq-copy dim">In the Meta app open WhatsApp &gt; Configuration, enter this URL with your verify token, and subscribe to messages and account_update. A number that is already on WhatsApp would have to be deleted there first, so choose “Also in the phone app” to keep it.</p></>}
+    {i.webhooks === 'missing' && <p className="hq-copy bad">Meta is not sending this account’s messages to the app. Check that the token has whatsapp_business_management, then connect again.</p>}
+    {i.webhooks === 'elsewhere' && <p className="hq-copy bad">Meta delivers this number’s messages to another address, so they do not arrive here. {i.partner ? 'The partner has to set the secret address for this number.' : 'Enter the webhook URL above in the Meta app.'}</p>}
+    {on && (!i.webhooks || i.webhooks === 'unknown') && <p className="hq-copy warn">Add the WhatsApp Business Account ID and press Test connection, so message delivery is switched on.</p>}
+    {on && !i.lastEvent && <p className="hq-copy warn">No message has arrived yet. Send one to the number to prove delivery works.</p>}
+    {on && i.phoneApp && <p className="hq-copy dim">{i.phoneApp === 'yes' ? 'This number also works in the WhatsApp Business phone app. Open the app there at least once a week: after about 14 days unopened, Meta ends the connection.' : 'This number is not used in the phone app.'}</p>}
+    {on && i.phoneApp === 'yes' && (i.importAsked
+      ? <p className="hq-copy">{i.importProgress === 'declined' ? 'Chat history was not shared from the phone app, so only new messages appear here.' : n >= 100 ? 'The chats of the last six months have arrived.' : `Chats are arriving from the phone app${n ? `: ${n}%` : ''}. Keep the app open on the phone.`}</p>
+      : <div className="hq-row wrap"><span className="hq-copy">Bring over the phone app’s contacts and up to six months of chats. Meta allows this once, within 24 hours of connecting.</span><Btn small disabled={i.webhooks !== 'subscribed'} run={async () => { const r = await act<{ message: string }>('whatsapp.import', {}); if (r) toast('ok', r.message); }}>Bring over chats</Btn></div>)}
+  </>;
 }
 
 const NUMS = [['delayPaymentHours', 'Payment not finished or confirmed after, hours'], ['delayNewHours', 'New order waits more than, hours'], ['delayInProgressHours', 'In progress more than, hours'], ['delayReadyHours', 'Ready but not shipped more than, hours'], ['delayShippedHours', 'In delivery more than, hours'], ['replyMinutes', 'WhatsApp reply target, minutes'], ['lowStock', 'Low stock at or below, units'], ['historyDays', 'Read orders back this far, days']] as const;

@@ -58,7 +58,7 @@ Check Settings > Rules > How Salla statuses are read. In particular, `completed`
 5. Press **Connect and test**. This also subscribes the app to the account's messages.
 6. Send a message to the number. It should appear within seconds.
 
-**Decide about the number first.** A number that is already used on WhatsApp must be [deleted there first](https://developers.facebook.com/documentation/business-messaging/whatsapp/business-phone-numbers/phone-numbers) before it can be registered with the Cloud API, and then no longer works in the WhatsApp apps. A new number avoids this. To keep using the WhatsApp Business phone app on the same number, it has to be connected through a Meta Solution Partner or Tech Provider ("coexistence"). Then also subscribe to `smb_message_echoes` and `history`: Meta sends up to 180 days of earlier chats once, and replies typed on the phone appear in the inbox. With a normal connection Meta gives no earlier chats.
+**The current number stays in the phone app.** It is connected through a Meta partner, not with the steps above: follow [Keep the current WhatsApp Business number](WHATSAPP-COEXISTENCE.md). The steps above are for a number that lives only in the headquarters, or for Meta's free test number. A number that is already used on WhatsApp would have to be [deleted there first](https://developers.facebook.com/documentation/business-messaging/whatsapp/business-phone-numbers/phone-numbers), so never use them for the current one.
 
 More than 24 hours after a customer's last message only approved templates may be sent. The inbox then shows the template form. Templates are written and approved in WhatsApp Manager. Ones that need a picture, a code or a changing link can only be sent from there.
 

@@ -1,7 +1,7 @@
 import type { EmployeeState, Provider, RoomId } from '../types';
 
 /** Office geometry in world pixels. Room art is in public/hq/rooms, drawn from the visual references. */
-export const WORLD = { w: 1622, h: 1038, floor: 850, sky: -150 };
+export const WORLD = { w: 1622, h: 1038, floor: 850, sky: -215 };
 
 export interface Room { id: RoomId; label: string; x: number; y: number; w: number; h: number; provider?: Provider; view: string }
 export const ROOMS: Room[] = [
@@ -37,9 +37,14 @@ export const DESK: Record<string, { room: RoomId } & Point> = {
 };
 /** Where people stand while nothing is in progress: feet position. */
 const BREAK: Record<string, Point> = {
-  creative: { x: 446, y: 268 }, marketing: { x: 705, y: 806 }, social: { x: 560, y: 806 }, salla: { x: 1112, y: 268 }, it: { x: 446, y: 470 },
-  ceo: { x: 810, y: 584 }, hr: { x: 922, y: 806 }, support: { x: 1192, y: 520 }, finance: { x: 446, y: 700 }, operations: { x: 1206, y: 700 }, pm: { x: 1060, y: 806 },
+  creative: { x: 446, y: 268 }, marketing: { x: 705, y: 806 }, social: { x: 636, y: 806 }, salla: { x: 1112, y: 268 }, it: { x: 396, y: 596 },
+  ceo: { x: 776, y: 584 }, hr: { x: 852, y: 584 }, support: { x: 1252, y: 596 }, finance: { x: 480, y: 596 }, operations: { x: 1140, y: 596 }, pm: { x: 985, y: 806 },
 };
+/** Two people who are both free and stand together: by the sofas, in front of the reception, at the water cooler and at the coffee machine. */
+const COMPANY = [['social', 'marketing'], ['ceo', 'hr'], ['it', 'finance'], ['operations', 'support']] as const;
+export const chatsBetween = (free: Map<string, Point>): [string, string][] => COMPANY.filter(([a, b]) => free.has(a) && free.has(b)).map(([a, b]) => [a, b]);
+/** Small talk only. Nothing here may sound like news about the business. */
+export const SMALL_TALK = [['More coffee?', 'Always.'], ['Tea or coffee?', 'Tea, please.'], ['Nice view tonight.', 'Best in Riyadh.'], ['New plant?', 'It just grew.']] as const;
 /** Meeting chairs: `far` seats face the viewer from behind the table. */
 export const MEETING: ({ far: boolean } & Point)[] = [
   { far: false, ...chair('meeting', 189, 170) }, { far: false, ...chair('meeting', 137, 170) }, { far: false, ...chair('meeting', 245, 170) },

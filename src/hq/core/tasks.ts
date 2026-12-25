@@ -51,9 +51,11 @@ export async function getTask(ws: Workspace, id: string): Promise<Task> {
 
 export async function setStatus(
   ws: Workspace, id: string, to: TaskStatus, actor: string,
-  o: { note?: string; assignee?: string; evidence?: string; approval?: Approval | null; releaseKey?: boolean } = {},
+  o: { note?: string; assignee?: string; evidence?: string; approval?: Approval | null; releaseKey?: boolean; from?: TaskStatus } = {},
 ): Promise<Task> {
   const cur = await getTask(ws, id);
+  // `from` claims a step: of two people doing it at the same moment, only one gets it.
+  if (o.from && cur.status !== o.from) throw new TaskError('Someone else just changed this task. Reload and try again.');
   if (cur.status !== to && !canMove(cur.status, to)) throw new TaskError(`A task can't go from ${cur.status} to ${to}.`);
   const row = await one<Task>(
     `update hq.tasks set status = $3, assignee = coalesce($4, assignee), evidence = coalesce($5, evidence),

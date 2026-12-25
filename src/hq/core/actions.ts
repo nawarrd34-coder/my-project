@@ -5,10 +5,10 @@ import { tick } from '../agents/tick';
 import { ask } from '../agents/assistant';
 import { one, q } from '../db/client';
 import { SALLA_STATUSES, stageFor, syncSalla, testSalla, updateOrderStatus } from '../integrations/salla';
-import { disconnect, saveCredentials } from '../integrations/store';
+import { disconnect, saveCredentials, setDeliveryKey } from '../integrations/store';
 import { syncTiktok } from '../integrations/tiktok';
 import { retryEvent } from '../integrations/webhooks';
-import { listTemplates, sendReply, sendTemplate, testWhatsapp } from '../integrations/whatsapp';
+import { importPhoneApp, listTemplates, sendReply, sendTemplate, testWhatsapp } from '../integrations/whatsapp';
 import { testAi } from '../reports/ai';
 import { saveReport } from '../reports/report';
 import type { Permission, Role } from '../types';
@@ -66,7 +66,7 @@ export const ACTIONS = {
     if (i.assignee && !rosterById[i.assignee]) throw new HttpError(400, 'Unknown employee.');
     const a = { ...t.approval, decision: i.decision, decidedBy: s.name, decidedAt: new Date().toISOString(), note: i.note };
     // Claim the decision first, so two clicks can never run the action twice.
-    await setStatus(s.workspace, i.id, 'in_progress', s.name, { approval: a, assignee: i.assignee, note: `${{ approved: 'Approved', rejected: 'Rejected', changes: 'Changes requested' }[i.decision]}${i.note ? `: ${i.note}` : ''}` });
+    await setStatus(s.workspace, i.id, 'in_progress', s.name, { from: 'needs_approval', approval: a, assignee: i.assignee, note: `${{ approved: 'Approved', rejected: 'Rejected', changes: 'Changes requested' }[i.decision]}${i.note ? `: ${i.note}` : ''}` });
     await audit(s.workspace, s.name, `approval.${i.decision}`, `#${t.number} ${t.title}`, { note: i.note });
     if (i.decision === 'approved' && a.action) {
       try {
@@ -124,15 +124,15 @@ export const ACTIONS = {
     await publish(s.workspace, 'finance');
   }),
   'meeting.start': action('meetings.run', z.object({ kind: z.enum(['daily', 'weekly', 'monthly']) }), async (s, i) => {
-    if (await one(`select 1 from hq.meetings where workspace = $1 and status = 'running'`, [s.workspace])) throw new HttpError(409, 'A meeting is already running.');
-    const m = await one<{ id: string }>('insert into hq.meetings (workspace, kind, started_by) values ($1,$2,$3) returning id', [s.workspace, i.kind, s.name]);
+    const m = await one<{ id: string }>('insert into hq.meetings (workspace, kind, started_by) values ($1,$2,$3) on conflict do nothing returning id', [s.workspace, i.kind, s.name]);
+    if (!m) throw new HttpError(409, 'A meeting is already running.');
     await publish(s.workspace, 'meetings', 'employees');
     try {
       const report = await saveReport(s.workspace, i.kind);
-      await q('update hq.meetings set report_id = $2::uuid where id = $1::uuid', [m!.id, report]);
+      await q('update hq.meetings set report_id = $2::uuid where id = $1::uuid', [m.id, report]);
       await publish(s.workspace, 'meetings');
-      return { id: m!.id, report };
-    } catch (e) { await q(`update hq.meetings set status = 'done', ended_at = now() where id = $1::uuid`, [m!.id]); await publish(s.workspace, 'meetings', 'employees'); throw e; }
+      return { id: m.id, report };
+    } catch (e) { await q(`update hq.meetings set status = 'done', ended_at = now() where id = $1::uuid`, [m.id]); await publish(s.workspace, 'meetings', 'employees'); throw e; }
   }),
   'meeting.end': action('meetings.run', z.object({}), async (s) => { await q(`update hq.meetings set status = 'done', ended_at = now() where workspace = $1 and status = 'running'`, [s.workspace]); await publish(s.workspace, 'meetings', 'employees'); }),
   'report.generate': action('reports.read', z.object({ kind: z.enum(['daily', 'weekly', 'monthly']), complete: z.boolean().default(false) }), async (s, i) => ({ id: await saveReport(s.workspace, i.kind, { complete: i.complete }) })),
@@ -151,6 +151,8 @@ export const ACTIONS = {
     await audit('live', s.name, 'integration.test', i.provider);
     return { message: 'The connection works.' };
   }),
+  'whatsapp.partner': action('settings.manage', z.object({ on: z.boolean() }), async (s, i) => { liveOnly(s); const key = await setDeliveryKey('live', i.on); await audit('live', s.name, i.on ? 'whatsapp.partner.address' : 'whatsapp.partner.off', 'whatsapp'); return { key }; }),
+  'whatsapp.import': action('settings.manage', z.object({}), async (s) => { liveOnly(s); await importPhoneApp('live'); await audit('live', s.name, 'whatsapp.import', 'whatsapp'); return { message: 'Asked. Keep the WhatsApp Business app open on the phone while the chats arrive.' }; }),
   'integration.disconnect': action('settings.manage', z.object({ provider }), async (s, i) => { liveOnly(s); await disconnect('live', i.provider); await audit('live', s.name, 'integration.disconnect', i.provider); }),
   'settings.save': action('settings.manage', OperationsSettings.partial(), async (s, i) => {
     const next = OperationsSettings.parse({ ...(await getSettings(s.workspace)), ...i });

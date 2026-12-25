@@ -23,6 +23,8 @@ const VIEWS: Record<string, { title: string; room: RoomId; wide?: boolean; icon:
 const NAV: [string, string, IconName][] = [['', 'Home', 'home'], ['reports', 'Reports', 'reports'], ['tasks', 'Tasks', 'tasks'], ['meetings', 'Meetings', 'meetings'], ['team', 'Team', 'team'], ['settings', 'Settings', 'settings']];
 const ROOM_ICON: Record<RoomId, IconName> = { creative: 'creative', social: 'social', salla: 'salla', meeting: 'meeting', it: 'it', central: 'central', whatsapp: 'whatsapp', finance: 'finance', lobby: 'lobby', operations: 'operations' };
 
+const LIGHTS_KEY = 'hq-lights';
+
 export function HqApp({ initial }: { initial: HqState }) {
   const [state, setState] = useState(initial), [live, setLive] = useState(false), [toasts, setToasts] = useState<Toast[]>([]), [lost, setLost] = useState<string | null>(null);
   const pathname = usePathname(), search = useSearchParams(), listeners = useRef(new Set<(t: string[]) => void>()), ids = useRef(0);
@@ -94,8 +96,8 @@ export function HqApp({ initial }: { initial: HqState }) {
 
 /** The live building, with real buttons laid over the canvas for rooms and people. */
 function Office({ view, wide }: { view: RoomId | null; wide: boolean }) {
-  const { state, go, path } = useCtx(), host = useRef<HTMLDivElement>(null), scene = useRef<HqScene | null>(null), [failed, setFailed] = useState(false), [loading, setLoading] = useState(true);
-  const labels = useRef(new Map<string, HTMLElement>()), [hover, setHover] = useState<RoomId | null>(null), goRef = useRef(go); goRef.current = go;
+  const { state, go, path, can } = useCtx(), host = useRef<HTMLDivElement>(null), scene = useRef<HqScene | null>(null), [failed, setFailed] = useState(false), [loading, setLoading] = useState(true);
+  const labels = useRef(new Map<string, HTMLElement>()), [hover, setHover] = useState<RoomId | null>(null), [said, setSaid] = useState<Record<string, string>>({}), [dark, setDark] = useState(false), goRef = useRef(go); goRef.current = go;
   const open = useCallback((id: RoomId) => goRef.current(ROOMS.find((r) => r.id === id)!.view), []);
   const region = useCallback((): Region => {
     const w = host.current!.clientWidth, h = host.current!.clientHeight, phone = w < 760, side = phone ? 0 : 92;
@@ -111,7 +113,7 @@ function Office({ view, wide }: { view: RoomId | null; wide: boolean }) {
     void import('../scene/HqScene').then(async ({ HqScene }) => {
       if (dead || !host.current) return;
       const s = new HqScene(host.current, {
-        onRoom: open, onHover: setHover,
+        onRoom: open, onHover: setHover, onSay: (id, text) => setSaid((s) => { const n = { ...s }; if (text) n[id] = text; else delete n[id]; return n; }),
         onFrame: (project, scale, people) => {
           for (const r of ROOMS) { const el = labels.current.get(r.id); if (el) { const p = project({ x: r.x + r.w / 2, y: r.y + 4 }); el.style.transform = `translate(${p.x}px, ${p.y}px) translate(-50%, -62%)`; } }
           for (const [id, a] of people) { const el = labels.current.get(`p-${id}`); if (el) { const p = project({ x: a.x, y: a.y }); el.style.transform = `translate(${p.x}px, ${p.y}px) translate(-50%, -100%)`; el.style.width = `${Math.max(24, 34 * scale)}px`; el.style.height = `${Math.max(30, a.h * scale)}px`; } }
@@ -130,21 +132,23 @@ function Office({ view, wide }: { view: RoomId | null; wide: boolean }) {
   useEffect(() => {
     scene.current?.setData({ employees: state.employees, meeting: !!state.meeting, providers: Object.fromEntries(state.integrations.map((i) => [i.provider, i.status === 'error' ? 'error' : i.freshness === 'none' && i.status !== 'connected' ? 'none' : i.freshness === 'stale' ? 'stale' : 'live'])) });
   }, [state, loading]);
+  useEffect(() => { setDark(localStorage.getItem(LIGHTS_KEY) === 'off'); }, []);
+  useEffect(() => { scene.current?.setDark(dark); }, [dark, loading]);
   const done = useRef<Record<string, number>>({});
   useEffect(() => { for (const e of state.employees) { if (done.current[e.id] !== undefined && e.completed7d > done.current[e.id]) scene.current?.celebrate(e.id); done.current[e.id] = e.completed7d; } }, [state.employees]);
   useEffect(() => { scene.current?.highlight(hover); }, [hover, view]);
   const keep = (id: string) => (el: HTMLElement | null) => { if (el) labels.current.set(id, el); else labels.current.delete(id); };
-  const hint = (id: RoomId): { n: number; tone: string } | null => { const c = state.counts; return id === 'salla' && c.delayed ? { n: c.delayed, tone: 'warn' } : id === 'whatsapp' && c.unanswered ? { n: c.unanswered, tone: 'warn' } : id === 'operations' && c.approvals ? { n: c.approvals, tone: '' } : null; };
+  const hint = (id: RoomId): { n: number; tone: string; means: string } | null => { const c = state.counts; return id === 'salla' && c.delayed ? { n: c.delayed, tone: 'warn', means: 'delayed' } : id === 'whatsapp' && c.unanswered ? { n: c.unanswered, tone: 'warn', means: 'unanswered' } : id === 'operations' && c.approvals ? { n: c.approvals, tone: '', means: 'waiting for approval' } : null; };
   return (
     <div className="hq-office">
       <div ref={host} className="hq-canvas" />
       <div className={`hq-labels ${loading || failed ? 'flat' : ''}`}>
-        {ROOMS.map((r) => { const h = hint(r.id); return <button key={r.id} type="button" ref={keep(r.id)} className={`hq-room ${hover === r.id ? 'over' : ''} ${view === r.id ? 'on' : ''}`} onClick={() => open(r.id)} onPointerEnter={() => setHover(r.id)} onPointerLeave={() => setHover(null)} tabIndex={view ? -1 : 0}><Icon n={ROOM_ICON[r.id]} s={17} className={`c-${r.id}`} />{r.label}{h && <em className={h.tone}>{h.n}</em>}</button>; })}
-        {!loading && !failed && state.employees.map((e) => <button key={e.id} type="button" ref={keep(`p-${e.id}`)} className={`hq-person ${path[0] === 'team' && path[1] === e.id ? 'on' : ''}`} onClick={() => go(`team/${e.id}`)} aria-label={`${e.name}, ${STATE[e.state]}`} tabIndex={view ? -1 : 0}><span><b>{e.name}</b>{STATE[e.state]}</span></button>)}
+        {ROOMS.map((r) => { const h = hint(r.id); return <button key={r.id} type="button" aria-label={h ? `${r.label}, ${h.n} ${h.means}` : undefined} ref={keep(r.id)} className={`hq-room ${hover === r.id ? 'over' : ''} ${view === r.id ? 'on' : ''}`} onClick={() => open(r.id)} onPointerEnter={() => setHover(r.id)} onPointerLeave={() => setHover(null)} tabIndex={view ? -1 : 0}><Icon n={ROOM_ICON[r.id]} s={17} className={`c-${r.id}`} />{r.label}{h && <em className={h.tone}>{h.n}</em>}</button>; })}
+        {!loading && !failed && state.employees.map((e) => <button key={e.id} type="button" ref={keep(`p-${e.id}`)} className={`hq-person ${path[0] === 'team' && path[1] === e.id ? 'on' : ''}`} onClick={() => { scene.current?.greet(e.id); go(`team/${e.id}`); }} aria-label={`${e.name}, ${STATE[e.state]}`} tabIndex={view ? -1 : 0}>{said[e.id] ? <i className="hq-say" aria-hidden>{said[e.id]}</i> : e.state === 'needs_approval' && can('approvals.decide') && <i className="hq-say ask" aria-hidden><b>{e.name}</b> needs you</i>}<span><b>{e.name}</b>{STATE[e.state]}</span></button>)}
       </div>
       {loading && <p className="hq-loading">Opening the building…</p>}
       {failed && <p className="hq-loading">The building could not be drawn in this browser. Every office still opens from the list.</p>}
-      {!loading && !failed && !view && <div className="hq-zoom"><button type="button" aria-label="Zoom in" onClick={() => scene.current?.zoomBy(1.35)}>+</button><button type="button" aria-label="Zoom out" onClick={() => scene.current?.zoomBy(1 / 1.35)}>−</button></div>}
+      {!loading && !failed && !view && <div className="hq-zoom"><button type="button" aria-label="Zoom in" onClick={() => scene.current?.zoomBy(1.35)}>+</button><button type="button" aria-label="Zoom out" onClick={() => scene.current?.zoomBy(1 / 1.35)}>−</button><button type="button" aria-label="Building lights" aria-pressed={!dark} title={dark ? 'Turn the lights on' : 'Turn the lights off'} onClick={() => { localStorage.setItem(LIGHTS_KEY, dark ? 'on' : 'off'); setDark(!dark); }}><Icon n="light" s={18} /></button></div>}
     </div>
   );
 }

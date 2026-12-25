@@ -13,7 +13,7 @@ if (process.env.HQ_TEST_DATABASE_URL) process.env.DATABASE_URL = process.env.HQ_
 const fake = {
   orders: new Map<string, Record<string, unknown>>(), salla: { access: 'a1', refresh: 'r1', n: 1, refreshes: 0, reuse: 0, limitOnce: false, writes: [] as { path: string; body: string }[] },
   sent: [] as Record<string, unknown>[], tiktokScopes: 'user.info.basic,video.list', next: '', windows: [] as string[],
-  templates: [] as Record<string, unknown>[], subscribed: false, media: new Map<string, { bytes: Buffer; mime: string; size?: number }>(),
+  templates: [] as Record<string, unknown>[], subscribed: false, number: {} as Record<string, unknown>, synced: [] as string[], media: new Map<string, { bytes: Buffer; mime: string; size?: number }>(),
   claude: { mode: 'ok' as 'ok' | 'bad key' | 'refusal', asked: [] as { system: string; messages: { content: unknown }[]; model: string }[] },
 };
 const body = async (r: IncomingMessage) => { let s = ''; for await (const c of r) s += c; return s; };
@@ -56,11 +56,12 @@ const server = createServer(async (req, res) => {
     if (u.pathname.endsWith('/messages')) { fake.sent.push(JSON.parse(text)); return json(200, { messages: [{ id: `wamid.out${fake.sent.length}` }] }); }
     if (u.pathname.endsWith('/message_templates')) return json(200, { data: fake.templates });
     if (u.pathname.endsWith('/subscribed_apps')) { if (req.method === 'POST') { fake.subscribed = true; return json(200, { success: true }); } return json(200, { data: fake.subscribed ? [{ whatsapp_business_api_data: { id: '1' } }] : [] }); }
+    if (u.pathname.endsWith('/smb_app_data')) { fake.synced.push(JSON.parse(text).sync_type); return json(200, { messaging_product: 'whatsapp', request_id: `req${fake.synced.length}` }); }
     const file = fake.media.get(u.pathname.split('/').pop()!);
     if (file && u.pathname.includes('/files/')) { res.writeHead(200, { 'content-type': file.mime }); return res.end(file.bytes); }
     if (file) return json(200, { url: `http://${req.headers.host}/graph/files/${u.pathname.split('/').pop()}`, mime_type: file.mime, file_size: file.size ?? file.bytes.length });
     if (/\/m\d+$/.test(u.pathname)) return json(400, { error: { message: 'Media not found', code: 100 } });
-    return json(200, { display_phone_number: '+966 50', verified_name: 'YouthStudio', quality_rating: 'GREEN' });
+    return json(200, { display_phone_number: '+966 50', verified_name: 'YouthStudio', quality_rating: 'GREEN', ...fake.number });
   }
   if (u.pathname === '/v2/oauth/token/') return json(200, { access_token: 'tt', refresh_token: 'ttr', expires_in: 86400, scope: fake.tiktokScopes });
   if (u.pathname === '/v2/user/info/') return json(200, { data: { user: { display_name: 'youth' } }, error: { code: 'ok' } });
@@ -149,6 +150,8 @@ test('Salla: parallel calls refresh a single-use token once', async () => {
   assert.deepEqual([fake.salla.refreshes, fake.salla.reuse], [1, 0]);
 });
 
+/** Moves what a customer wrote into the past (or back, with a negative number). */
+const aged = (id: string, h: number) => m.db.q(`update hq.messages set at = at - make_interval(hours => $2::int) where conversation_id = $1 and direction = 'in'`, [id, h]);
 const deliver = async (p: 'salla' | 'whatsapp', b: Record<string, unknown>) => { const id = await m.webhooks.receive('live', p, JSON.stringify(b), b); return id ? m.webhooks.processEvent(id) : 'duplicate'; };
 
 test('Salla webhook: applied once, foreign stores ignored, payload not kept', async () => {
@@ -184,6 +187,22 @@ test('delayed order: one task, assigned to the agent, closed when the order move
   await m.rules.checkOrders('live');
   const [done] = await find();
   assert.equal(done.status, 'completed'); assert.match(done.evidence, /next stage/);
+});
+
+test('only one meeting can run', async () => {
+  const start = () => m.db.q(`insert into hq.meetings (workspace, kind, started_by) values ('demo', 'daily', 'test')`);
+  await start(); await assert.rejects(start(), /duplicate key/);
+  await m.db.q(`delete from hq.meetings where workspace = 'demo'`);
+  const both = await Promise.allSettled([act('meeting.start', { kind: 'daily' }), act('meeting.start', { kind: 'daily' })]);
+  assert.deepEqual(both.map((r) => r.status === 'fulfilled' ? 'started' : r.reason.message).sort(), ['A meeting is already running.', 'started']);
+  await act('meeting.end', {}); await m.db.q(`delete from hq.meetings`); await m.db.q(`delete from hq.reports`);
+});
+
+test('a decision is claimed only while it is still waiting', async () => {
+  const t = await m.tasks.createTask('live', { title: 'Claim me', actor: 'test', source: 'manual', department: 'operations', approval: { kind: 'decision', question: 'Yes?', requestedBy: 'test' } });
+  const claim = () => m.tasks.setStatus('live', t!.id, 'in_progress', 'Owner', { from: 'needs_approval' });
+  await claim(); await assert.rejects(claim(), /Someone else/);
+  await m.tasks.setStatus('live', t!.id, 'completed', 'test', { evidence: 'done' });
 });
 
 test('an order change reaches Salla only after an approval, and once', async () => {
@@ -232,8 +251,8 @@ test('WhatsApp: overdue and refund messages raise tasks; replying needs a person
   assert.equal((await m.db.q<{ status: string }>(`select status from hq.tasks where rule = 'wa-unanswered'`))[0].status, 'completed');
   await deliver('whatsapp', wa([], { statuses: [{ id: 'wamid.out1', status: 'read' }] })); await deliver('whatsapp', wa([], { statuses: [{ id: 'wamid.out1', status: 'delivered' }] }));
   assert.equal((await m.db.q<{ status: string }>(`select status from hq.messages where id = 'wamid.out1'`))[0].status, 'read');
-  await m.db.q(`update hq.conversations set last_in_at = now() - interval '25 hours' where id = '9665'`);
-  await assert.rejects(act('whatsapp.send', { conversationId: '9665', text: 'late' }), /24 hours/);
+  await aged('9665', 25);
+  await assert.rejects(act('whatsapp.send', { conversationId: '9665', text: 'late' }), /24 hours/); await aged('9665', -25);
   assert.equal(fake.sent.length, 1);
 });
 
@@ -430,7 +449,7 @@ test('WhatsApp templates: only sendable ones are offered, values are required, a
     tpl('named', { parameter_format: 'NAMED', components: [{ type: 'HEADER', format: 'TEXT', text: 'Order {{number}}' }, { type: 'BODY', text: 'Hi {{name}}' }] })];
   const l = await act('whatsapp.templates', {}) as { templates: { name: string; fields: { key: string; example: string | null }[] }[]; hidden: number };
   assert.deepEqual([l.templates.map((t) => t.name), l.hidden], [['order', 'named'], 3]); assert.deepEqual(l.templates[0].fields.map((f) => f.example), ['سارة', '10']);
-  await m.db.q(`update hq.conversations set last_in_at = now() - interval '30 hours' where id = '9665'`);
+  await aged('9665', 30);
   await assert.rejects(act('whatsapp.send', { conversationId: '9665', text: 'x' }), /24 hours/);
   await assert.rejects(act('whatsapp.sendTemplate', { conversationId: '9665', name: 'order', language: 'ar', values: { 'body.1': 'سارة' } }), /every field/);
   await act('whatsapp.sendTemplate', { conversationId: '9665', name: 'order', language: 'ar', values: { 'body.1': 'سارة', 'body.2': '1201' } });
@@ -438,6 +457,7 @@ test('WhatsApp templates: only sendable ones are offered, values are required, a
   assert.equal((await row<{ body: string }>(`select body from hq.messages where conversation_id = '9665' and type = 'template'`)).body, 'مرحباً سارة، طلبك 1201');
   await act('whatsapp.sendTemplate', { conversationId: '9665', name: 'named', language: 'ar', values: { 'header.number': '7', 'body.name': 'Sara' } });
   assert.deepEqual((fake.sent[fake.sent.length - 1].template as { components: unknown }).components, [{ type: 'header', parameters: [{ type: 'text', parameter_name: 'number', text: '7' }] }, { type: 'body', parameters: [{ type: 'text', parameter_name: 'name', text: 'Sara' }] }]);
+  await aged('9665', -30);
 });
 
 test('WhatsApp files are copied before Meta deletes them, within a size limit', async () => {
@@ -474,6 +494,105 @@ test('WhatsApp: connecting switches message delivery on; the inbox can be search
   assert.ok((await list({ filter: 'mine' })).conversations.some((c) => c.id === '9665')); assert.equal((await list({ filter: 'mine', q: 'قديمة' })).conversations.length, 0);
   const one = await list({ limit: '1' }); assert.deepEqual([one.conversations.length, one.more], [1, true]);
   const v = (await m.views.conversationView(owner, '9665', 3))!; assert.deepEqual([v.messages.length, v.more], [3, true]);
+});
+
+/* ---- keeping the number in the WhatsApp Business phone app (Meta calls this coexistence) ---- */
+const wabaEvent = (field: string, value: object, id = '43') => ({ object: 'whatsapp_business_account', entry: [{ id, changes: [{ field, value }] }] });
+
+test('WhatsApp through a partner: deliveries are accepted by the secret address, and by nothing weaker', async () => {
+  const none = new Headers(), signed = (k: string) => new Headers({ 'x-hub-signature-256': `sha256=${m.crypto.hmac256(k, '{}')}` });
+  assert.equal(m.webhooks.verifyWhatsapp('{}', signed('partner-app'), { appSecret: 'ours' }, null).ok, false, 'no secret address: only our own app signature counts');
+  assert.equal(m.webhooks.verifyWhatsapp('{}', none, { appSecret: 'ours' }, '').ok, false);
+  assert.equal(m.webhooks.verifyWhatsapp('{}', none, {}, '').ok, false, 'an empty key never matches a missing one');
+  const { key } = await act('whatsapp.partner', { on: true }) as { key: string };
+  assert.ok(key.length >= 40);
+  const c = m.store.credentials(await m.store.getIntegration('live', 'whatsapp'));
+  assert.equal(m.webhooks.verifyWhatsapp('{}', signed('partner-app'), c, key).ok, true);
+  assert.equal(m.webhooks.verifyWhatsapp('{}', signed('partner-app'), c, key.slice(1)).ok, false);
+  assert.ok(!JSON.stringify(await m.views.settingsView(owner, 'https://hq.example')).includes(key), 'the key is shown once and not again');
+  assert.notEqual((await act('whatsapp.partner', { on: true }) as { key: string }).key, key, 'a new address replaces the old one');
+});
+
+test('WhatsApp through a partner: we never change where Meta delivers, and say so when it is not to us', async () => {
+  process.env.HQ_PUBLIC_URL = 'https://hq.example';
+  const state = async () => (await m.store.getIntegration('live', 'whatsapp')).account;
+  fake.subscribed = false;
+  fake.number = { is_on_biz_app: true, platform_type: 'CLOUD_API', webhook_configuration: { application: 'https://partner.example/hook' } };
+  await act('integration.test', { provider: 'whatsapp' });
+  assert.equal(fake.subscribed, false, 'the partner owns the subscription');
+  assert.deepEqual([(await state()).webhooks, (await state()).phoneApp], ['elsewhere', 'yes']);
+  fake.number.webhook_configuration = { application: 'https://partner.example/hook', whatsapp_business_account: 'https://hq.example/api/webhooks/whatsapp/an-old-key' };
+  await act('integration.test', { provider: 'whatsapp' });
+  assert.equal((await state()).webhooks, 'elsewhere', 'an address with an old key is refused here, so nothing arrives');
+  const { key } = await act('whatsapp.partner', { on: true }) as { key: string };
+  fake.number.webhook_configuration = { whatsapp_business_account: `https://hq.example/api/webhooks/whatsapp/${key}` };
+  await act('integration.test', { provider: 'whatsapp' });
+  assert.equal((await state()).webhooks, 'subscribed');
+  assert.ok(!JSON.stringify(await state()).includes(key), 'the secret address is not copied into plain storage');
+});
+
+test('WhatsApp: when Meta disconnects the number an urgent task opens with the reason, and closes on reconnection', async () => {
+  const task = () => row<{ status: string; description: string; priority: string }>(`select status, description, priority from hq.tasks where rule = 'integration-down' and entity_id = 'whatsapp' order by created_at desc limit 1`);
+  await deliver('whatsapp', wabaEvent('account_update', { event: 'PARTNER_REMOVED', waba_info: { waba_id: 'someone-else' }, disconnection_info: { reason: 'PRIMARY_INACTIVITY', initiated_by: 'SYSTEM' } }, 'partner'));
+  assert.equal((await m.store.getIntegration('live', 'whatsapp')).status, 'connected', 'another business of the same partner');
+  await deliver('whatsapp', wabaEvent('account_update', { event: 'PARTNER_REMOVED', waba_info: { waba_id: '43' }, disconnection_info: { reason: 'PRIMARY_INACTIVITY', initiated_by: 'SYSTEM' } }, 'partner'));
+  await m.rules.checkSystems('live');
+  assert.match((await task()).description, /phone app was not opened/i); assert.equal((await task()).priority, 'urgent');
+  await deliver('whatsapp', wabaEvent('account_update', { event: 'ACCOUNT_RECONNECTED' }));
+  await m.rules.checkSystems('live');
+  assert.equal((await task()).status, 'completed');
+  fake.number.platform_type = 'NOT_APPLICABLE';
+  await assert.rejects(m.whatsapp.testWhatsapp('live'), /not connected to the WhatsApp Cloud API/);
+  assert.equal((await m.store.getIntegration('live', 'whatsapp')).status, 'error');
+  fake.number.platform_type = 'CLOUD_API'; await m.whatsapp.testWhatsapp('live');
+});
+
+test('WhatsApp: contacts and chats of the phone app are asked for once, and names from it fill the threads', async () => {
+  assert.deepEqual(fake.synced, []);
+  await act('whatsapp.import', {});
+  assert.deepEqual(fake.synced, ['smb_app_state_sync', 'history']);
+  await assert.rejects(act('whatsapp.import', {}), /only once/);
+  assert.equal(fake.synced.length, 2);
+  const contact = (action: string, x: object) => inbox({ state_sync: [{ type: 'contact', action, contact: x, metadata: { timestamp: at(0) } }] });
+  await deliver('whatsapp', contact('add', { full_name: 'Huda Salem', first_name: 'Huda', phone_number: '966777' }));
+  assert.equal(await row(`select 1 from hq.conversations where id = '966777'`), undefined, 'a contact is not a conversation');
+  const old = { id: 'phone-p1', from: '966777', timestamp: at(3), type: 'media_placeholder', history_context: { status: 'READ' } };
+  await deliver('whatsapp', inbox({ history: [{ metadata: { phase: 0, chunk_order: 1, progress: 40 }, threads: [{ id: '966777', context: { wa_id: '966777' }, messages: [old, { id: 'phone-p2', from: '96650111', timestamp: at(2), type: 'media_placeholder', history_context: { status: 'READ' } }] }] }] }));
+  assert.equal((await row<{ customer_name: string }>(`select customer_name from hq.conversations where id = '966777'`)).customer_name, 'Huda Salem');
+  assert.equal((await m.store.getIntegration('live', 'whatsapp')).account.importProgress, '40');
+  await deliver('whatsapp', inbox({ history: [{ errors: [{ code: 2593109, title: 'History sync is turned off by the business from the WhatsApp Business App' }] }] }));
+  assert.equal((await m.store.getIntegration('live', 'whatsapp')).account.importProgress, 'declined');
+});
+
+test('WhatsApp: pictures from old chats complete the old messages and are not counted as new replies', async () => {
+  const e = inbox({ message_echoes: [{ id: 'phone-p2', from: '96650111', to: '966777', timestamp: at(2), type: 'image', image: { id: 'phone-pic2', mime_type: 'image/jpeg', caption: 'المقاس' } }] });
+  (e.entry[0].changes[0] as Record<string, unknown>).field = 'history';
+  const turns = async () => (await m.db.q('select 1 from hq.response_turns where answered_at is not null')).length, before = await turns();
+  await deliver('whatsapp', e);
+  assert.deepEqual(await row(`select type, body, historic, sent_by from hq.messages where id = 'phone-p2'`), { type: 'image', body: 'المقاس', historic: true, sent_by: null });
+  assert.ok(await row(`select 1 from hq.media where message_id = 'phone-p2'`)); assert.equal(await turns(), before);
+});
+
+test('WhatsApp: a chat from before the connection does not open the 24-hour reply window', async () => {
+  assert.equal((await m.views.conversationView(owner, '966777', 10))!.windowOpen, false);
+  await assert.rejects(m.whatsapp.sendReply('live', '966777', 'هلا', 'Owner'), /approved template/);
+  await deliver('whatsapp', inbox({ messages: [{ id: 'phone-p3', from: '966777', timestamp: at(0.05), type: 'text', text: { body: 'متوفر؟' } }] }));
+  assert.equal((await m.views.conversationView(owner, '966777', 10))!.windowOpen, true);
+  await m.whatsapp.sendReply('live', '966777', 'نعم', 'Owner');
+});
+
+test('WhatsApp: first response time counts the start of a conversation, average response time counts every reply', async () => {
+  const from = new Date(m.time.dayStart(ago(24 * 6)).getTime() + 9 * 3600_000), said = (id: string, t: Date) => ({ id, from: '966555', timestamp: String(Math.floor(t.getTime() / 1000)), type: 'text', text: { body: 'سؤال' } });
+  const start = new Date(from.getTime() + 60_000), min = (n: number) => new Date(start.getTime() + n * 60_000), to = min(200);
+  const reply = (id: string, t: Date) => m.whatsapp.recordOutbound('live', { id, to: { phone: '966555', userId: null }, type: 'text', body: 'رد', by: 'Owner', at: t } as never);
+  const before = await m.metrics.metrics('live', from, to); assert.equal(before.whatsapp.firstSeconds, null);
+  await deliver('whatsapp', inbox({ messages: [said('fr1', min(0))] })); await reply('fr2', min(10));
+  await deliver('whatsapp', inbox({ messages: [said('fr3', min(60))] })); await reply('fr4', min(62));
+  const x = (await m.metrics.metrics('live', from, to)).whatsapp;
+  assert.deepEqual([x.firstSeconds, x.avgSeconds, x.turns], [600, 360, 2]);
+  const v = (await m.views.DEPT_VIEWS.whatsapp.get(owner, new URLSearchParams())) as unknown as { trend: { day: string; incoming: number; conversations: number }[] };
+  const day = v.trend.find((d) => d.day === m.time.dayKey(from))!; assert.deepEqual([day.incoming, day.conversations], [2, 1], 'two messages, one customer');
+  await m.db.q(`delete from hq.messages where conversation_id = '966555'`); await m.db.q(`delete from hq.response_turns where conversation_id = '966555'`); await m.db.q(`delete from hq.conversations where id = '966555'`);
 });
 
 test('finished reports wait for the platforms, then say what is missing', async () => {
@@ -567,5 +686,10 @@ test('every employee has a place for every state, and walks along the halls', ()
       assert.ok(Math.abs(at.x - to.x) < 1 && Math.abs(at.y - to.y) < 1, `${id} ${a}>${b} arrives`);
     }
   }
+  // People only chat with someone who is really free and standing next to them.
+  const free = (...who: string[]) => new Map(who.map((id) => [id, W.spotFor(id, 'available', [])]));
+  assert.deepEqual(W.chatsBetween(free('social')), []); assert.deepEqual(W.chatsBetween(free('social', 'ceo')), []);
+  assert.deepEqual(W.chatsBetween(free('social', 'marketing')), [['social', 'marketing']]);
+  for (const [a, b] of W.chatsBetween(free(...ids))) { const p = W.spotFor(a, 'available', []), n = W.spotFor(b, 'available', []); assert.ok(Math.hypot(p.x - n.x, p.y - n.y) < 130, `${a} and ${b} stand together`); }
   const seats = ids.map((id) => W.spotFor(id, 'in_meeting', ids)); assert.equal(new Set(seats.map((s) => `${s.x},${s.y}`)).size, ids.length, 'nobody shares a chair');
 });

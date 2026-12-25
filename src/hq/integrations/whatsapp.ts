@@ -1,13 +1,17 @@
+import { safeEqual } from '../core/crypto';
 import { one, q, tx } from '../db/client';
 import { publish } from '../core/events';
 import type { Workspace } from '../types';
 import { ApiError, apiFetch } from './http';
-import { credentials, getIntegration, markConnected, markError, markSynced } from './store';
+import { credentials, getIntegration, markConnected, markError, markSynced, patchAccount } from './store';
 
 /*
  * WhatsApp Business Platform, Cloud API. Messages arrive only by webhook, so the inbox starts at the moment the
- * webhook is connected. The one exception is a number that is moved over from the WhatsApp Business phone app
- * through a Meta Solution Partner: Meta then sends up to six months of its chats as `history` webhooks.
+ * webhook is connected. The one exception is a number that is also used in the WhatsApp Business phone app,
+ * connected through a Meta partner (Meta calls this coexistence): Meta then sends up to six months of its chats as
+ * `history` webhooks, its contacts as `smb_app_state_sync`, and what staff type on the phone as `smb_message_echoes`.
+ *
+ * Nothing in this file registers, deregisters, moves or deletes a number. Doing that by mistake would end its use in the phone app.
  *
  * Definitions used everywhere:
  *   message       one inbound or outbound WhatsApp message
@@ -171,18 +175,54 @@ async function importHistory(ws: Workspace, v: Json, business: string | null) {
       [ws, conv, who.phone, who.userId, who.username, lastOf('in'), lastOf('out'), last.body.slice(0, 200), rows[0].at]);
     await q(
       `insert into hq.messages (workspace, id, conversation_id, direction, type, body, status, at, historic)
-       select $1, r.id, $2, r.direction, r.type, r.body, r.status, r.at, true from jsonb_to_recordset($3::text::jsonb) as r(id text, direction text, type text, body text, status text, at timestamptz) on conflict do nothing`,
+       select $1, r.id, $2, r.direction, r.type, r.body, r.status, r.at, true from jsonb_to_recordset($3::text::jsonb) as r(id text, direction text, type text, body text, status text, at timestamptz)
+       on conflict (workspace, id) do update set type = excluded.type, body = excluded.body where messages.historic and messages.type = 'media_placeholder'`,
       [ws, conv, JSON.stringify(rows)]);
     for (const r of rows) if (r.media) await noteMedia(ws, r.id!, r.media);
   }
 }
 
+/** The phone app's address book. It names conversations; a contact who never wrote is not a conversation. */
+async function syncContacts(ws: Workspace, rows: Json[]) {
+  for (const r of rows) {
+    const c = obj(r.contact), phone = digits(c.phone_number), userId = str(c.user_id), id = phone ?? userId, name = str(c.full_name) ?? str(c.first_name);
+    if (str(r.type) !== 'contact' || !id) continue;
+    if (str(r.action) === 'remove') await q('delete from hq.contacts where workspace = $1 and (phone = $2 or user_id = $3)', [ws, phone, userId]);
+    else if (name) await q(`insert into hq.contacts (workspace, id, phone, user_id, name) values ($1,$2,$3,$4,$5) on conflict (workspace, id) do update set phone = excluded.phone, user_id = coalesce(excluded.user_id, contacts.user_id), name = excluded.name`, [ws, id, phone, userId, name]);
+  }
+}
+const nameFromContacts = (ws: Workspace) => q(`update hq.conversations c set customer_name = k.name from hq.contacts k where c.workspace = $1 and k.workspace = $1 and c.customer_name is null and (k.phone = c.customer_phone or k.user_id = c.user_id)`, [ws]);
+
+const LOST: Record<string, string> = {
+  PRIMARY_INACTIVITY: 'The WhatsApp Business phone app was not opened for about 14 days.', COMPANION_INACTIVITY: 'The connection was not used for about 30 days.',
+  USER_RE_REGISTERED: 'The number was set up again on another phone.', CHANGE_NUMBER: 'The phone app changed to another number.',
+  BUSINESS_DOWNGRADE: 'The number was moved to the personal WhatsApp app.', ACCOUNT_DISCONNECTED: 'The WhatsApp account was disconnected or deleted.',
+};
+/** Meta tells the app that owns the connection when it ends. Through a partner that message goes to the partner, so testWhatsapp also asks. */
+async function accountChanged(ws: Workspace, v: Json) {
+  const event = str(v.event), d = obj(v.disconnection_info);
+  if (event === 'PARTNER_REMOVED') await markError(ws, 'whatsapp', `Meta disconnected the number from the headquarters. ${LOST[str(d.reason) ?? ''] ?? 'It was disconnected in the phone app.'} The phone app keeps working. Connect the number again to receive messages here.`);
+  if (event === 'ACCOUNT_OFFBOARDED') await markError(ws, 'whatsapp', 'The WhatsApp Business app was set up on another phone, which paused the connection. On that phone, keep the connected app ticked during setup and it returns by itself within minutes.');
+  if (event === 'ACCOUNT_RECONNECTED') await markSynced(ws, 'whatsapp');
+}
+
 export async function handleWhatsappEvent(ws: Workspace, payload: Json): Promise<void> {
-  const own = ws === 'live' ? credentials(await getIntegration(ws, 'whatsapp')).phoneNumberId : null;
+  const cred: Record<string, string> = ws === 'live' ? credentials(await getIntegration(ws, 'whatsapp')) : {}, own = cred.phoneNumberId;
   for (const entry of arr(payload.entry)) for (const change of arr(entry.changes)) {
     const v = obj(change.value), meta = obj(v.metadata), pid = str(meta.phone_number_id);
     if (own && pid && pid !== own) continue; // another number on the same app
-    const contacts = arr(v.contacts);
+    if (str(change.field) === 'account_update') {
+      if ((str(obj(v.waba_info).waba_id) ?? str(entry.id)) === cred.businessAccountId) await accountChanged(ws, v);
+      continue;
+    }
+    const contacts = arr(v.contacts), business = digits(meta.display_phone_number);
+    // Files of old chats come as single messages, after the chats themselves. They belong to the past, not to today's replies.
+    if (str(change.field) === 'history') for (const m of [...arr(v.messages), ...arr(v.message_echoes)]) {
+      const out = digits(m.from) === business, id = str(out ? m.to : m.from);
+      await importHistory(ws, { history: [{ threads: [{ id, context: { wa_id: id, user_id: out ? m.to_user_id : m.from_user_id }, messages: [m] }] }] }, business);
+    }
+    if (v.state_sync) { await syncContacts(ws, arr(v.state_sync)); await nameFromContacts(ws); }
+    if (str(change.field) === 'history' && !v.history) continue;
     const who = (phone: string | null, userId: string | null): Customer => {
       const c = contacts.find((x) => (userId && str(x.user_id) === userId) || (phone && digits(x.wa_id) === phone)) ?? (contacts.length === 1 ? contacts[0] : {}), p = obj(c.profile);
       return { phone: phone ?? digits(c.wa_id), userId: userId ?? str(c.user_id), username: str(p.username), name: str(p.name) };
@@ -199,7 +239,13 @@ export async function handleWhatsappEvent(ws: Workspace, payload: Json): Promise
       if (id) await recordOutbound(ws, { id, to: who(digits(m.to), str(m.to_user_id)), type: str(m.type) ?? 'text', body: bodyOf(m), at: when(m.timestamp), by: 'WhatsApp Business app', media: mediaOf(m) });
     }
     for (const s of arr(v.statuses)) await recordStatus(ws, s);
-    if (v.history) await importHistory(ws, v, digits(meta.display_phone_number));
+    if (v.history) {
+      await importHistory(ws, v, business);
+      await nameFromContacts(ws);
+      const h = arr(v.history), progress = Math.max(0, ...h.map((x) => Number(obj(x.metadata).progress) || 0));
+      if (h.some((x) => arr(x.errors).some((e) => Number(e.code) === 2593109))) await patchAccount(ws, 'whatsapp', { importProgress: 'declined' });
+      else if (progress > (Number((await getIntegration(ws, 'whatsapp')).account.importProgress) || 0)) await patchAccount(ws, 'whatsapp', { importProgress: String(progress) });
+    }
   }
   await publish(ws, 'whatsapp', 'employees');
 }
@@ -226,25 +272,52 @@ const waba = (c: Record<string, string>) => {
   return encodeURIComponent(c.businessAccountId);
 };
 
-/** `subscribe` is only set when the owner presses Connect: it asks Meta to send this account's messages to our app. */
+const HOOK_PATH = '/api/webhooks/whatsapp';
+/** Where Meta really delivers this number's messages: the most specific address wins. Null when Meta doesn't say. */
+function deliversHere(v: unknown, key: string | undefined): boolean | null {
+  const w = obj(v), url = str(w.phone_number) ?? str(w.whatsapp_business_account) ?? str(w.application);
+  if (!url) return null;
+  try { const u = new URL(url), base = process.env.HQ_PUBLIC_URL; return safeEqual(u.pathname.replace(/\/$/, ''), key ? `${HOOK_PATH}/${key}` : HOOK_PATH) && (!base || u.host === new URL(base).host); } catch { return false; }
+}
+
+/** `subscribe` is only set when the owner presses Connect: it asks Meta to send this account's messages to our app. Through a partner nothing is changed, because the subscription is the partner's. */
 export async function testWhatsapp(ws: Workspace, subscribe = false) {
   try {
-    const data = await graph(ws, (c) => `${encodeURIComponent(c.phoneNumberId)}?fields=display_phone_number,verified_name,quality_rating`);
-    const prev = (await getIntegration(ws, 'whatsapp')).account;
+    const data = await graph(ws, (c) => `${encodeURIComponent(c.phoneNumberId)}?fields=display_phone_number,verified_name,quality_rating,is_on_biz_app,platform_type,webhook_configuration`);
+    const row = await getIntegration(ws, 'whatsapp'), prev = row.account, cred = credentials(row), platform = str(data.platform_type);
+    if (platform && platform !== 'CLOUD_API') throw new ApiError('WhatsApp', 400, 'This number is not connected to the WhatsApp Cloud API. If it was, open the WhatsApp Business app on the phone and check Settings > Account > Business Platform.');
     let webhooks = prev.webhooks ?? 'unknown';
-    if (subscribe && credentials(await getIntegration(ws, 'whatsapp')).businessAccountId) {
+    if (subscribe && cred.businessAccountId && !cred.deliveryKey) {
       const subscribed = async () => arr((await graph(ws, (c) => `${waba(c)}/subscribed_apps`)).data).length > 0;
       if (!(await subscribed())) await graph(ws, (c) => `${waba(c)}/subscribed_apps`, { method: 'POST' });
       webhooks = (await subscribed()) ? 'subscribed' : 'missing';
     }
-    await markConnected(ws, 'whatsapp', { ...prev, name: str(data.verified_name) ?? '', phone: str(data.display_phone_number) ?? '', quality: str(data.quality_rating) ?? '', webhooks });
+    const here = deliversHere(data.webhook_configuration, cred.deliveryKey);
+    if (here !== null && webhooks !== 'missing') webhooks = here ? 'subscribed' : 'elsewhere';
+    await markConnected(ws, 'whatsapp', { ...prev, name: str(data.verified_name) ?? '', phone: str(data.display_phone_number) ?? '', quality: str(data.quality_rating) ?? '', webhooks, phoneApp: data.is_on_biz_app === true ? 'yes' : 'no' });
     await markSynced(ws, 'whatsapp');
   } catch (e) { await markError(ws, 'whatsapp', e instanceof Error ? e.message : 'Check failed'); throw e; }
 }
 
-interface Target { id: string; last_in_at: string | null; customer_phone: string | null; user_id: string | null }
+/** Contacts and up to six months of chats from the phone app. Meta allows each request once, within 24 hours of connecting. */
+export async function importPhoneApp(ws: Workspace) {
+  const { account } = await getIntegration(ws, 'whatsapp');
+  if (account.phoneApp !== 'yes') throw new ApiError('WhatsApp', 400, 'This number is not used in the WhatsApp Business phone app, so there is nothing to bring over.');
+  if (account.importAsked) throw new ApiError('WhatsApp', 400, 'Meta allows this only once per connection, and it was already asked for.');
+  if (account.webhooks !== 'subscribed') throw new ApiError('WhatsApp', 400, 'Messages are not delivered to the headquarters yet. Fix that first, because the chats are sent only once.');
+  for (const sync_type of account.contactsAsked ? ['history'] : ['smb_app_state_sync', 'history']) {
+    await graph(ws, (c) => `${encodeURIComponent(c.phoneNumberId)}/smb_app_data`, { method: 'POST', body: { messaging_product: 'whatsapp', sync_type } });
+    await patchAccount(ws, 'whatsapp', sync_type === 'history' ? { importAsked: new Date().toISOString() } : { contactsAsked: 'yes', importProgress: '0' });
+  }
+}
+
+/** Meta opens the 24 hours for free text only for messages that reached the connected number, never for older chats. */
+export const WINDOW_FROM = `(select max(x.at) from hq.messages x where x.workspace = c.workspace and x.conversation_id = c.id and x.direction = 'in' and not x.historic)`;
+export const windowOpen = (from: string | null) => !!from && Date.now() - new Date(from).getTime() < 24 * 3600_000;
+
+interface Target { id: string; window_from: string | null; customer_phone: string | null; user_id: string | null }
 async function target(ws: Workspace, conversationId: string): Promise<Target> {
-  const t = await one<Target>('select id, last_in_at, customer_phone, user_id from hq.conversations where workspace = $1 and id = $2', [ws, conversationId]);
+  const t = await one<Target>(`select id, ${WINDOW_FROM} as window_from, customer_phone, user_id from hq.conversations c where workspace = $1 and id = $2`, [ws, conversationId]);
   if (!t) throw new ApiError('WhatsApp', 404, 'This conversation no longer exists.');
   return t;
 }
@@ -262,7 +335,7 @@ async function send(ws: Workspace, t: Target, message: Json, body: string, by: s
 /** Sends one free-form text. Only ever called from a person pressing Send. */
 export async function sendReply(ws: Workspace, conversationId: string, text: string, by: string) {
   const t = await target(ws, conversationId);
-  if (!t.last_in_at || Date.now() - new Date(t.last_in_at).getTime() > 24 * 3600_000)
+  if (!windowOpen(t.window_from))
     throw new ApiError('WhatsApp', 400, 'More than 24 hours have passed since the customer wrote. WhatsApp only allows an approved template message now.');
   await send(ws, t, { type: 'text', text: { body: text } }, text, by);
 }

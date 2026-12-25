@@ -52,7 +52,7 @@ export async function buildReport(ws: Workspace, kind: MeetingKind, p: Period, p
       line('Average order', (m) => m.orders.average, sar, 'up', 'Salla', 'salla'), line('Cancelled', (m) => m.orders.cancelled, n, 'down', 'Salla', 'salla'), line('Returned', (m) => m.orders.refunded, n, 'down', 'Salla', 'salla')] },
     { id: 'support', title: 'Customer service', room: 'whatsapp', lines: [
       line('Messages received', (m) => m.whatsapp.incoming, n, null, 'WhatsApp', 'whatsapp'), line('Conversations', (m) => m.whatsapp.conversations, n, null, 'WhatsApp', 'whatsapp'),
-      line('Response rate', (m) => m.whatsapp.rate, pct, 'up', 'WhatsApp', 'whatsapp'), line('Median response time', (m) => m.whatsapp.medianSeconds, (v) => duration(v), 'down', 'WhatsApp', 'whatsapp')] },
+      line('Response rate', (m) => m.whatsapp.rate, pct, 'up', 'WhatsApp', 'whatsapp'), line('First response time', (m) => m.whatsapp.firstSeconds, (v) => duration(v), 'down', 'WhatsApp', 'whatsapp'), line('Median response time', (m) => m.whatsapp.medianSeconds, (v) => duration(v), 'down', 'WhatsApp', 'whatsapp')] },
     { id: 'content', title: 'Content', room: 'social', lines: [
       line('Video views gained', (m) => m.tiktok.views, n, 'up', 'TikTok', 'tiktok', 'Views gained need two daily snapshots.'), line('Followers gained', (m) => m.tiktok.followerGain, n, 'up', 'TikTok', 'tiktok', 'Growth needs two daily snapshots.'),
       line('Videos published', (m) => m.tiktok.published, n, 'up', 'TikTok', 'tiktok')] },

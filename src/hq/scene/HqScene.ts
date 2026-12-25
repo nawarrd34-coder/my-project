@@ -1,6 +1,6 @@
-import { Application, Assets, Container, Graphics, Rectangle, Sprite, Spritesheet, Texture, TilingSprite, type Ticker } from 'pixi.js';
+import { Application, Assets, Container, Graphics, Rectangle, RenderTexture, Sprite, Spritesheet, Texture, TilingSprite, type Ticker } from 'pixi.js';
 import type { EmployeeState, Provider, RoomId } from '../types';
-import { clampCamera, DESK, overviewCamera, pathBetween, ROOMS, roomAt, roomById, roomCamera, spotFor, WORLD, type Camera, type Point, type Region, type Spot } from './world';
+import { chatsBetween, clampCamera, DESK, overviewCamera, pathBetween, ROOMS, roomAt, roomById, roomCamera, SMALL_TALK, spotFor, WORLD, type Camera, type Point, type Region, type Spot } from './world';
 
 export interface SceneEmployee { id: string; state: EmployeeState }
 export interface SceneData { employees: SceneEmployee[]; providers: Partial<Record<Provider, 'live' | 'stale' | 'none' | 'error'>>; meeting: boolean }
@@ -9,6 +9,8 @@ export interface SceneCallbacks {
   onHover(id: RoomId | null): void;
   /** Called every frame with screen positions, so labels can be real HTML buttons. */
   onFrame(project: (p: Point) => Point, scale: number, people: Map<string, Point & { h: number }>): void;
+  /** Someone starts or stops saying something. */
+  onSay(id: string, text: string | null): void;
 }
 
 interface Actor {
@@ -17,11 +19,17 @@ interface Actor {
 const BUBBLE: Partial<Record<EmployeeState, string>> = { needs_approval: 'icon/ask', blocked: 'icon/alert', offline: 'icon/sleep', in_meeting: 'icon/chat' };
 const SPEED = 118; // world px per second
 
+/** Light map: the building at a quarter of its size, multiplied over the scene when the lights are off. */
+const LM = 4, EDGE = 16, NIGHT = '#4a4486';
+interface Lamp { sprite: Sprite; full: number; who?: string }
+
 /** Draws the building. It knows nothing about the business: it receives states and shows them. */
 export class HqScene {
   private app = new Application();
   private world = new Container();
   private people = new Container();
+  /** Above the darkness: what needs attention stays readable with the lights off. */
+  private icons = new Container();
   private actors = new Map<string, Actor>();
   private dim = new Map<RoomId, Graphics>();
   private glow = new Map<string, Graphics>();
@@ -44,6 +52,15 @@ export class HqScene {
   private cleanup: (() => void)[] = [];
   private reduced = false;
   private pending: SceneData | null = null;
+  private lights = new Container();
+  private lamps: Lamp[] = [];
+  private lightMap!: RenderTexture;
+  private night!: Sprite;
+  private dark = false;
+  private said = new Map<string, number>();
+  private nextChat = 6;
+  private turn = 0;
+  private reply: { at: number; who: string; text: string } | null = null;
 
   constructor(private host: HTMLElement, private cb: SceneCallbacks) {}
 
@@ -79,15 +96,19 @@ export class HqScene {
   /* ---------- building ---------- */
   private build(t: Record<string, Texture>) {
     const w = this.world, add = (tex: Texture, x: number, y: number, s = 1) => { const o = new Sprite(tex); o.position.set(x, y); o.scale.set(s); w.addChild(o); return o; };
-    const ground = new Graphics().rect(-3000, 60, 7600, 1700).fill('#2a1c45').rect(-3000, WORLD.h, 7600, 900).fill('#3b2856');
-    w.addChild(new Graphics().rect(-3000, -2200, 7600, 1700).fill('#140d2b'));
-    const sky = add(t.skyline, WORLD.w / 2 - 1920, -562, 1.6);
+    const ground = new Graphics().rect(-3000, 8, 7600, 1752).fill('#2a1c45').rect(-3000, WORLD.h, 7600, 900).fill('#3b2856');
+    w.addChild(new Graphics().rect(-3000, -2200, 7600, 1560).fill('#140d2b'));
+    const sky = add(t.skyline, WORLD.w / 2 - 1920, 12 - 420 * 1.6, 1.6);
     for (let i = 0; i < 34; i++) {
-      const s = new Graphics().rect(0, 0, 2, 2).fill('#fff'); s.position.set((i * 397) % 2600 - 480, -560 + ((i * 131) % 330)); this.stars.push(s); w.addChild(s);
+      const s = new Graphics().rect(0, 0, 2, 2).fill('#fff'); s.position.set((i * 397) % 2600 - 480, -640 + ((i * 131) % 400)); this.stars.push(s); w.addChild(s);
     }
     void sky; w.addChild(ground);
     for (const side of [-1, 1]) for (let i = 0; i < 26; i++) {
       const x = side < 0 ? -70 - ((i * 83) % 900) : WORLD.w + 10 + ((i * 97) % 900), p = add(t.palm, x, 40 + i * 36, 1.5); p.tint = 0x8d7bb5;
+    }
+    // A row of trees hides where the city meets the garden.
+    for (let i = 0; i < 34; i++) for (const side of [-1, 1]) {
+      const p = add(t.palm, side < 0 ? -60 - i * 27 : WORLD.w + 6 + i * 27, -44 - ((i * 37) % 26), 0.9 + ((i * 13) % 5) / 20); p.tint = 0x5d4d8c;
     }
     w.addChild(new Graphics().rect(-14, -12, WORLD.w + 28, WORLD.floor + 12).fill('#120b20').rect(-9, -7, WORLD.w + 18, WORLD.floor + 7).fill('#d8b6bd').rect(-3, -2, WORLD.w + 6, WORLD.floor + 2).fill('#241633'));
     const floor = new TilingSprite({ texture: t.floor, width: WORLD.w, height: WORLD.floor }); w.addChild(floor);
@@ -108,7 +129,60 @@ export class HqScene {
     this.hover.alpha = 0; w.addChild(this.hover);
     this.people.sortableChildren = true; w.addChild(this.people);
     add(t.entrance, 0, WORLD.floor);
+    this.buildLights();
     this.app.stage.addChild(w);
+  }
+
+  private buildLights() {
+    const c = document.createElement('canvas'); c.width = c.height = 64;
+    const g = c.getContext('2d')!, r = g.createRadialGradient(32, 32, 0, 32, 32, 32);
+    // Few steps instead of a smooth falloff, so light looks drawn like the rest.
+    for (const [at, a] of [[0, 1], [0.28, 1], [0.29, 0.72], [0.5, 0.72], [0.51, 0.42], [0.74, 0.42], [0.75, 0.18], [1, 0.18]]) r.addColorStop(at, `rgba(255,255,255,${a})`);
+    g.fillStyle = r; g.beginPath(); g.arc(32, 32, 32, 0, Math.PI * 2); g.fill();
+    const tex = Texture.from(c), W = (WORLD.w + EDGE * 2) / LM, H = (WORLD.h + EDGE) / LM;
+    this.textures.push(tex);
+    this.lights.addChild(new Graphics().rect(0, 0, W, H).fill(NIGHT));
+    const lamp = (x: number, y: number, w: number, h: number, tint: string, full: number, who?: string) => {
+      const s = new Sprite(tex); s.anchor.set(0.5); s.position.set((x + EDGE) / LM, (y + EDGE) / LM); s.width = w / LM; s.height = h / LM; s.tint = tint; s.blendMode = 'add'; s.alpha = who ? 0 : full;
+      this.lights.addChild(s); this.lamps.push({ sprite: s, full, who });
+    };
+    for (const [id, d] of Object.entries(DESK)) lamp(d.x, d.y - 34, 210, 150, '#ffc98a', 0.8, id);
+    lamp(roomById.meeting.x + 190, roomById.meeting.y + 120, 440, 260, '#ffc98a', 0.8, 'meeting');
+    const at = (id: RoomId, x: number, y: number) => ({ x: roomById[id].x + x, y: roomById[id].y + y });
+    for (const [p, w, h, tint, a] of [
+      [at('creative', 206, 62), 300, 170, '#b06cff', 0.5], [at('central', 330, 60), 620, 170, '#8f8dff', 0.42], [at('lobby', 341, 60), 200, 230, '#c79bff', 0.6],
+      [at('meeting', 190, 50), 200, 120, '#8f8dff', 0.4], [{ x: 1196, y: 600 }, 170, 150, '#ffc98a', 0.45], [{ x: WORLD.w / 2, y: 940 }, 620, 260, '#ffb873', 0.6],
+    ] as [Point, number, number, string, number][]) lamp(p.x, p.y, w, h, tint, a);
+    this.lightMap = RenderTexture.create({ width: W, height: H, scaleMode: 'nearest' });
+    this.night = new Sprite(this.lightMap); this.night.scale.set(LM); this.night.position.set(-EDGE, -EDGE); this.night.blendMode = 'multiply'; this.night.alpha = 0; this.night.visible = false;
+    this.world.addChild(this.night, this.icons);
+  }
+  /** Lights off: the building goes dark and only the desks where someone is working, and a running meeting, stay lit. */
+  setDark(on: boolean) { this.dark = on; if (this.ready && this.reduced) this.night.alpha = on ? 1 : 0; }
+  private lightTick(dt: number) {
+    const k = this.reduced ? 1 : Math.min(1, dt * 4);
+    this.night.alpha += ((this.dark ? 1 : 0) - this.night.alpha) * k;
+    this.night.visible = this.night.alpha > 0.01;
+    if (!this.night.visible) return;
+    for (const l of this.lamps) if (l.who) { const a = this.actors.get(l.who), on = l.who === 'meeting' ? !!this.pending?.meeting : !!a && !a.path.length && a.state === 'working'; l.sprite.alpha += ((on ? l.full : 0) - l.sprite.alpha) * k; }
+    this.app.renderer.render({ container: this.lights, target: this.lightMap });
+  }
+
+  /* ---------- words ---------- */
+  private say(id: string, text: string, seconds: number) { this.said.set(id, this.time + seconds); this.cb.onSay(id, text); }
+  /** The person noticed that you clicked. */
+  greet(id: string) { if (this.actors.get(id)?.state !== 'offline') this.say(id, 'Hey!', 1.8); }
+  private wordsTick() {
+    for (const [id, until] of this.said) if (this.time > until || this.actors.get(id)?.path.length) { this.said.delete(id); this.cb.onSay(id, null); }
+    const r = this.reply;
+    if (r && this.time > r.at) { this.reply = null; const a = this.actors.get(r.who); if (a?.state === 'available' && !a.path.length) this.say(r.who, r.text, 2.8); }
+    if (this.time < this.nextChat) return;
+    this.nextChat = this.time + 11;
+    const pairs = chatsBetween(new Map([...this.actors.values()].filter((a) => a.state === 'available' && !a.path.length).map((a) => [a.id, a])));
+    if (!pairs.length) return;
+    const [a, b] = pairs[this.turn % pairs.length], [ask, answer] = SMALL_TALK[this.turn++ % SMALL_TALK.length];
+    this.say(a, ask, 3.4);
+    this.reply = { at: this.time + 1.7, who: b, text: answer };
   }
 
   /* ---------- state ---------- */
@@ -122,7 +196,7 @@ export class HqScene {
       let a = this.actors.get(e.id);
       if (!a) {
         const body = new Sprite(), bubble = new Sprite(), shadow = new Graphics().ellipse(0, 0, 15, 4).fill({ color: '#160c26', alpha: 0.35 });
-        body.anchor.set(0.5, 1); bubble.anchor.set(0.5, 1); this.people.addChild(shadow, body, bubble);
+        body.anchor.set(0.5, 1); bubble.anchor.set(0.5, 1); this.people.addChild(shadow, body); this.icons.addChild(bubble);
         a = { id: e.id, body, bubble, shadow, state: e.state, spot, path: [], x: spot.x, y: spot.y, t: (e.id.length * 7) % 5, cheer: 0 };
         this.actors.set(e.id, a);
       } else if (a.spot.x !== spot.x || a.spot.y !== spot.y || a.spot.pose !== spot.pose) {
@@ -162,7 +236,7 @@ export class HqScene {
     a.shadow.visible = a.path.length > 0 || a.spot.pose === 'stand'; a.shadow.position.set(a.x, a.y - 2); a.shadow.zIndex = a.y - 1;
     const icon = a.cheer > 0 ? 'icon/ok' : a.path.length ? null : BUBBLE[a.state];
     a.bubble.visible = !!icon;
-    if (icon) { a.bubble.texture = f[icon]; a.bubble.scale.set(1.25); a.bubble.zIndex = 5000; a.bubble.position.set(a.x + (a.state === 'offline' ? 16 : 0), bubbleY + (this.reduced ? 0 : Math.sin(a.t * 3) * 2)); }
+    if (icon) { a.bubble.texture = f[icon]; a.bubble.scale.set(1.25); a.bubble.position.set(a.x + (a.state === 'offline' ? 16 : 0), bubbleY + (this.reduced ? 0 : Math.sin(a.t * 3) * 2)); }
     const g = this.glow.get(a.id)!, on = a.state === 'working' && !a.path.length;
     g.alpha += ((on ? 0.55 + 0.2 * Math.sin(a.t * 4) : 0) - g.alpha) * Math.min(1, dt * 6);
     return { x: a.x, y: Math.round(y), h: a.body.height };
@@ -215,6 +289,7 @@ export class HqScene {
       this.stars.forEach((s, i) => { s.alpha = 0.35 + 0.55 * Math.abs(Math.sin(this.time * 0.7 + i * 1.7)); });
       this.pinLight.alpha = 0.55 + 0.3 * Math.sin(this.time * 1.4);
     }
+    this.lightTick(dt); this.wordsTick();
     const at = new Map<string, Point & { h: number }>();
     for (const a of this.actors.values()) at.set(a.id, this.draw(a, dt));
     this.cb.onFrame((p) => ({ x: p.x * c.scale + Math.round(c.x), y: p.y * c.scale + Math.round(c.y) }), c.scale, at);

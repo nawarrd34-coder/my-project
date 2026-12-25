@@ -16,7 +16,7 @@ export interface Metrics {
   /** When our records start, if that is after the start of this period: the totals then miss part of it. */
   startsLate: { salla: string | null; whatsapp: string | null };
   orders: { total: number; sales: number; refunds: number; revenue: number; average: number | null; paid: number; cancelled: number; refunded: number };
-  whatsapp: { incoming: number; outgoing: number; conversations: number; turns: number; answered: number; rate: number | null; avgSeconds: number | null; medianSeconds: number | null };
+  whatsapp: { incoming: number; outgoing: number; conversations: number; turns: number; answered: number; rate: number | null; avgSeconds: number | null; medianSeconds: number | null; firstSeconds: number | null };
   tiktok: { views: number | null; followers: number | null; followerGain: number | null; published: number; viewsFrom: string | null };
   tasks: { created: number; completed: number };
   finance: { expenses: number; marketing: number; costOfGoods: number; entries: number; estimatedProfit: number | null };
@@ -59,7 +59,9 @@ export async function metrics(ws: Workspace, from: Date, to: Date): Promise<Metr
        from hq.messages where workspace = $1 and at >= $2::timestamptz and at < $3::timestamptz`, p),
     one<Record<string, number | null>>(
       `select count(*)::int as turns, count(answered_at)::int as answered, avg(extract(epoch from answered_at - started_at))::float8 as avg,
-        (percentile_cont(0.5) within group (order by extract(epoch from answered_at - started_at)))::float8 as median
+        (percentile_cont(0.5) within group (order by extract(epoch from answered_at - started_at)))::float8 as median,
+        -- The first answer of a conversation: nobody had written anything in the 24 hours before the customer did.
+        avg(extract(epoch from answered_at - started_at)) filter (where not exists (select 1 from hq.messages x where x.workspace = response_turns.workspace and x.conversation_id = response_turns.conversation_id and x.at < started_at and x.at > started_at - interval '24 hours'))::float8 as first
        from hq.response_turns where workspace = $1 and started_at >= $2::timestamptz and started_at < $3::timestamptz and coalesce(answered_by,'') <> 'closed'`, p),
     // Views and followers are running totals: a period is the difference between two daily snapshots.
     q<{ day: string; views: number | null; followers: number | null }>(
@@ -81,7 +83,7 @@ export async function metrics(ws: Workspace, from: Date, to: Date): Promise<Metr
   return {
     startsLate: { salla: late(cover.salla), whatsapp: late(cover.whatsapp) },
     orders: { total: o!.total, paid: o!.paid, sales: o!.sales, refunds: o!.refunds, revenue, average: o!.paid ? o!.sales / o!.paid : null, cancelled: o!.cancelled, refunded: o!.refunded },
-    whatsapp: { incoming: m!.incoming, outgoing: m!.outgoing, conversations: m!.conversations, turns: t!.turns!, answered: t!.answered!, rate: t!.turns ? t!.answered! / t!.turns : null, avgSeconds: t!.avg, medianSeconds: t!.median },
+    whatsapp: { incoming: m!.incoming, outgoing: m!.outgoing, conversations: m!.conversations, turns: t!.turns!, answered: t!.answered!, rate: t!.turns ? t!.answered! / t!.turns : null, avgSeconds: t!.avg, medianSeconds: t!.median, firstSeconds: t!.first },
     tiktok: { views: diff('views'), followers: z?.followers ?? null, followerGain: diff('followers'), published: vids!.n, viewsFrom: a?.day ?? null },
     tasks: { created: tk!.created, completed: tk!.completed },
     // Profit needs the cost of what was sold. Without it there is no honest number to show.

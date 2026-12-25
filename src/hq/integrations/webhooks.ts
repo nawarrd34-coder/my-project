@@ -2,7 +2,7 @@ import { one, q } from '../db/client';
 import { hmac256, open, safeEqual, seal, sha256 } from '../core/crypto';
 import type { Provider, Workspace } from '../types';
 import { handleSallaEvent } from './salla';
-import { credentials, getIntegration, markEvent } from './store';
+import { markEvent } from './store';
 import { handleWhatsappEvent } from './whatsapp';
 
 export type Verdict = { ok: true } | { ok: false; status: number; reason: string };
@@ -21,10 +21,11 @@ export function verifyMeta(raw: string, headers: Headers, appSecret: string | un
   const sig = headers.get('x-hub-signature-256')?.replace(/^sha256=/, '');
   return sig && safeEqual(sig, hmac256(appSecret, raw)) ? { ok: true } : { ok: false, status: 401, reason: 'Bad signature' };
 }
-export const webhookSecret = async (p: 'salla' | 'whatsapp') => {
-  const c = credentials(await getIntegration('live', p));
-  return p === 'salla' ? c.webhookSecret : c.appSecret;
-};
+/** Our own Meta app: its signature. A partner's app: the secret address the owner gave to the partner. */
+export function verifyWhatsapp(raw: string, headers: Headers, c: Record<string, string | undefined>, key: string | null): Verdict {
+  if (c.deliveryKey && key && safeEqual(key, c.deliveryKey)) return { ok: true };
+  return verifyMeta(raw, headers, c.appSecret);
+}
 
 /** Stores the delivery, encrypted, before it is acknowledged. The same delivery twice is stored once. */
 export async function receive(ws: Workspace, provider: Provider, raw: string, payload: Record<string, unknown>): Promise<string | null> {

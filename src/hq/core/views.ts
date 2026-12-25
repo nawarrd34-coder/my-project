@@ -1,6 +1,7 @@
 import { one, q } from '../db/client';
 import { delayedOrders, delayLimit, median, pendingPayments, type VideoRow } from '../agents/rules';
 import { missingScopes } from '../integrations/tiktok';
+import { WINDOW_FROM, windowOpen } from '../integrations/whatsapp';
 import { CREDENTIAL_FIELDS, credentials, missingCredentials, type IntegrationRow } from '../integrations/store';
 import { aiReady, type AiHealth } from '../reports/ai';
 import { backlog, baseline, metrics, type Metrics } from '../reports/metrics';
@@ -102,7 +103,7 @@ async function whatsapp(s: Session, sp: URLSearchParams) {
     one<Record<string, number | null>>(`select count(*) filter (where status <> 'closed')::int as open, count(*) filter (where status = 'closed')::int as closed, count(*) filter (where status <> 'closed' and waiting_since is not null)::int as unanswered,
        count(*) filter (where status <> 'closed' and waiting_since < now() - make_interval(mins => $2::int))::int as overdue, count(*) filter (where escalated and status <> 'closed')::int as escalated,
        max(extract(epoch from now() - waiting_since)) filter (where status <> 'closed')::float8 as longest from hq.conversations where workspace = $1`, [ws, set.replyMinutes]),
-    q<{ day: string; incoming: number; outgoing: number }>(`select ${local('at')} as day, count(*) filter (where direction='in')::int as incoming, count(*) filter (where direction='out')::int as outgoing from hq.messages where workspace = $1 and at >= $2::timestamptz group by 1`, [ws, since]),
+    q<{ day: string; incoming: number; outgoing: number; conversations: number }>(`select ${local('at')} as day, count(*) filter (where direction='in')::int as incoming, count(*) filter (where direction='out')::int as outgoing, count(distinct conversation_id) filter (where direction='in')::int as conversations from hq.messages where workspace = $1 and at >= $2::timestamptz group by 1`, [ws, since]),
     q(`with t as (select answered_by, count(*)::int as handled, avg(extract(epoch from answered_at - started_at))::float8 as avg from hq.response_turns where workspace = $1 and answered_at is not null and answered_by <> 'closed' and started_at > now() - interval '30 days' group by 1),
         a as (select assigned_to, count(*)::int as assigned, count(*) filter (where waiting_since is not null)::int as waiting from hq.conversations where workspace = $1 and status <> 'closed' and assigned_to is not null group by 1)
        select coalesce(t.answered_by, a.assigned_to) as name, coalesce(t.handled,0) as handled, t.avg, coalesce(a.assigned,0) as assigned, coalesce(a.waiting,0) as waiting from t full join a on a.assigned_to = t.answered_by order by handled desc`, [ws]),
@@ -111,17 +112,17 @@ async function whatsapp(s: Session, sp: URLSearchParams) {
        order by c.waiting_since is null, c.waiting_since, greatest(c.last_in_at, c.last_out_at) desc limit $4::int`, [ws, set.replyMinutes, search, limit + 1, s.name]),
   ]);
   const people = await q<{ name: string }>(`select name from hq.users where active and role in ('owner','manager','support') order by name`);
-  return { compare: cmp, now: c, trend: daysBack(14).map((d) => ({ day: d, incoming: 0, outgoing: 0, ...trend.find((t) => t.day === d) })), performance: perf, conversations: list.slice(0, limit), more: list.length > limit, replyMinutes: set.replyMinutes, people: people.map((p) => p.name), canReply: can(s.role, 'whatsapp.reply') };
+  return { compare: cmp, now: c, trend: daysBack(14).map((d) => ({ day: d, incoming: 0, outgoing: 0, conversations: 0, ...trend.find((t) => t.day === d) })), performance: perf, conversations: list.slice(0, limit), more: list.length > limit, replyMinutes: set.replyMinutes, people: people.map((p) => p.name), canReply: can(s.role, 'whatsapp.reply') };
 }
 
 export async function conversationView(s: Session, id: string, limit = 100) {
   const [c, m, orders] = await Promise.all([
-    one<Record<string, unknown>>('select * from hq.conversations where workspace = $1 and id = $2', [s.workspace, id]),
+    one<Record<string, unknown>>(`select c.*, ${WINDOW_FROM} as window_from from hq.conversations c where c.workspace = $1 and c.id = $2`, [s.workspace, id]),
     q(`select x.id, x.direction, x.type, x.body, x.status, x.error, x.sent_by, x.at, x.historic, case when f.message_id is not null then json_build_object('mime', f.mime, 'filename', f.filename, 'voice', f.voice, 'state', f.state, 'size', f.size) end as media
        from (select * from hq.messages where workspace = $1 and conversation_id = $2 order by at desc, id limit $3::int) x left join hq.media f on f.workspace = x.workspace and f.message_id = x.id order by x.at, x.id`, [s.workspace, id, limit + 1]),
     can(s.role, 'orders.read') ? q(`select o.id, o.reference, o.status_name, o.total::float8 as total, o.currency, o.created_at from hq.orders o join hq.conversations c on c.workspace = o.workspace and c.id = $2 and c.customer_phone = o.customer_phone where o.workspace = $1 order by o.created_at desc limit 5`, [s.workspace, id]) : [],
   ]);
-  return c ? { conversation: c, messages: m.slice(-limit), more: m.length > limit, orders, windowOpen: !!c.last_in_at && Date.now() - new Date(c.last_in_at as string).getTime() < DAY } : null;
+  return c ? { conversation: c, messages: m.slice(-limit), more: m.length > limit, orders, windowOpen: windowOpen(c.window_from as string | null) } : null;
 }
 
 async function social(s: Session) {
@@ -216,7 +217,7 @@ export async function settingsView(s: Session, origin: string) {
     integrations: rows.map((r) => {
       const c = credentials(r);
       return {
-        ...viewIntegration(r, ws), webhooks: r.account.webhooks ?? null, historyDone: r.provider === 'salla' ? (r.cursor as { backfillDone?: boolean }).backfillDone ?? false : null, missing: ws === 'live' ? missingCredentials(r) : [], scopes: r.scopes, missingScopes: r.provider === 'tiktok' && r.connected_at && ws === 'live' ? missingScopes(r.scopes) : [], tokenExpires: r.token_expires_at,
+        ...viewIntegration(r, ws), webhooks: r.account.webhooks ?? null, phoneApp: r.account.phoneApp ?? null, partner: !!c.deliveryKey, importAsked: r.account.importAsked ?? null, importProgress: r.account.importProgress ?? null, historyDone: r.provider === 'salla' ? (r.cursor as { backfillDone?: boolean }).backfillDone ?? false : null, missing: ws === 'live' ? missingCredentials(r) : [], scopes: r.scopes, missingScopes: r.provider === 'tiktok' && r.connected_at && ws === 'live' ? missingScopes(r.scopes) : [], tokenExpires: r.token_expires_at,
         // Secrets are write-only: the browser learns whether one is set, never its value.
         fields: CREDENTIAL_FIELDS[r.provider].map((f) => ({ key: f.key, label: f.label, hint: f.hint, secret: f.secret, set: !!c[f.key], fromEnv: !!process.env[f.env]?.trim(), env: f.env, value: f.secret ? null : c[f.key] ?? null })),
       };
