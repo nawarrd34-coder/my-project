@@ -50,6 +50,7 @@ export function credentials(row: IntegrationRow): Record<string, string> {
     if (v) out[f.key] = v;
   }
   if (row.provider === 'whatsapp' && saved.deliveryKey) out.deliveryKey = saved.deliveryKey;
+  if (row.provider === 'whatsapp' && saved.off) out.off = saved.off;
   return out;
 }
 /** Through a partner, messages are signed with the partner's app secret, which we never get: the secret address takes its place. */
@@ -73,6 +74,13 @@ export async function setDeliveryKey(ws: Workspace, on: boolean): Promise<string
   await q(`update hq.integrations set credentials_enc = $2 where workspace = $1 and provider = 'whatsapp'`, [ws, seal(saved)]);
   await publish(ws, 'integrations');
   return saved.deliveryKey ?? null;
+}
+/** WhatsApp works with a token the owner typed in, not with a sign-in, so "disconnected" is remembered until the owner connects again. */
+export async function setWhatsappOff(ws: Workspace, off: boolean, forgetToken = false) {
+  const row = await getIntegration(ws, 'whatsapp'), saved = row.credentials_enc ? open<Record<string, string>>(row.credentials_enc) : {};
+  if (off) saved.off = '1'; else delete saved.off;
+  if (forgetToken) delete saved.accessToken;
+  await q(`update hq.integrations set credentials_enc = $2 where workspace = $1 and provider = 'whatsapp'`, [ws, seal(saved)]);
 }
 export async function patchAccount(ws: Workspace, p: Provider, patch: Record<string, string>) {
   await q('update hq.integrations set account = account || $3::text::jsonb where workspace = $1 and provider = $2', [ws, p, JSON.stringify(patch)]);
@@ -153,6 +161,7 @@ export async function settlePrevious(ws: Workspace, p: Provider, keep: boolean, 
 }
 
 export async function disconnect(ws: Workspace, p: Provider) {
+  if (p === 'whatsapp') await setWhatsappOff(ws, true, true);
   await q(`update hq.integrations set tokens_enc = null, token_expires_at = null, connected_at = null, scopes = '', account = '{}', cursor = '{}', last_error = null,
     status = case when credentials_enc is null then 'not_configured' else 'configured' end where workspace = $1 and provider = $2`, [ws, p]);
   await q(`update hq.settings set value = value - 'waiting' where workspace = $1 and key = $2`, [ws, holderKey(p)]);

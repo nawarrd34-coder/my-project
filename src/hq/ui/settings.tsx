@@ -46,7 +46,7 @@ function Integration({ i, origin }: { i: Integ; origin: string }) {
       <div className="hq-row wrap">
         {oauth && <a className={`hq-btn main ${i.missing.filter((m) => m !== 'Webhook secret').length ? 'off' : ''}`} aria-disabled={i.missing.filter((m) => m !== 'Webhook secret').length > 0} href={i.missing.filter((m) => m !== 'Webhook secret').length ? undefined : `/api/hq/oauth/${p}/start`}>{on ? 'Connect again' : `Connect ${TITLE[p]}`}</a>}
         {(on || p === 'whatsapp') && <Btn run={async () => { const r = await act<{ message: string }>('integration.test', { provider: p }); if (r) toast('ok', r.message); }} disabled={!!i.missing.filter((m) => !/secret|verify/i.test(m)).length}>{on ? 'Test connection' : 'Connect and test'}</Btn>}
-        {on && (ask ? <><span className="hq-copy">Stop syncing and forget the access?</span><Btn kind="danger" run={() => act('integration.disconnect', { provider: p }).then(() => setAsk(false))}>Disconnect</Btn><Btn kind="ghost" run={() => setAsk(false)}>Keep</Btn></> : <Btn kind="ghost" run={() => setAsk(true)}>Disconnect</Btn>)}
+        {on && (ask ? <><span className="hq-copy">Stop syncing and forget the access?{p === 'whatsapp' && ' Messages that arrive until you connect again stay on WhatsApp only and are not added here later.'}</span><Btn kind="danger" run={() => act('integration.disconnect', { provider: p }).then(() => setAsk(false))}>Disconnect</Btn><Btn kind="ghost" run={() => setAsk(false)}>Keep</Btn></> : <Btn kind="ghost" run={() => setAsk(true)}>Disconnect</Btn>)}
       </div>
     </Card>
   );

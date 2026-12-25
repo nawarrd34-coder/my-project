@@ -3,7 +3,7 @@ import { one, q, tx } from '../db/client';
 import { publish } from '../core/events';
 import type { Workspace } from '../types';
 import { ApiError, apiFetch } from './http';
-import { claim, credentials, getIntegration, markConnected, markError, markSynced, patchAccount } from './store';
+import { claim, credentials, getIntegration, markConnected, markError, markSynced, patchAccount, setWhatsappOff } from './store';
 
 /*
  * WhatsApp Business Platform, Cloud API. Messages arrive only by webhook, so the inbox starts at the moment the
@@ -208,6 +208,7 @@ async function accountChanged(ws: Workspace, v: Json) {
 
 export async function handleWhatsappEvent(ws: Workspace, payload: Json): Promise<void> {
   const cred: Record<string, string> = ws === 'live' ? credentials(await getIntegration(ws, 'whatsapp')) : {}, own = cred.phoneNumberId;
+  if (cred.off) return; // disconnected by the owner
   for (const entry of arr(payload.entry)) for (const change of arr(entry.changes)) {
     const v = obj(change.value), meta = obj(v.metadata), pid = str(meta.phone_number_id);
     if (own && pid && pid !== own) continue; // another number on the same app
@@ -262,6 +263,7 @@ async function identityChanged(ws: Workspace, from: Customer, s: Json) {
 /* ---------- the Graph API ---------- */
 async function graph<T = Json>(ws: Workspace, path: (c: Record<string, string>) => string, init: { method?: string; body?: unknown } = {}): Promise<T> {
   const c = credentials(await getIntegration(ws, 'whatsapp'));
+  if (c.off) throw new ApiError('WhatsApp', 401, 'WhatsApp was disconnected here. The owner can connect it again in Settings > Integrations.');
   if (!c.phoneNumberId || !c.accessToken) throw new ApiError('WhatsApp', 401, 'Phone number ID and access token are needed first.');
   const { data } = await apiFetch<T>('WhatsApp', `${GRAPH()}/${path(c)}`, {
     method: init.method, headers: { authorization: `Bearer ${c.accessToken}`, ...(init.body ? { 'content-type': 'application/json' } : {}) }, body: init.body ? JSON.stringify(init.body) : undefined,
@@ -342,6 +344,13 @@ export async function sendReply(ws: Workspace, conversationId: string, text: str
   if (!windowOpen(t.window_from))
     throw new ApiError('WhatsApp', 400, 'More than 24 hours have passed since the customer wrote. WhatsApp only allows an approved template message now.');
   await send(ws, t, { type: 'text', text: { body: text } }, text, by);
+}
+
+/** The owner presses Connect. Only that ends a disconnection, and only if it works or leads to the question about the previous number (409). */
+export async function connectWhatsapp(ws: Workspace) {
+  const off = !!credentials(await getIntegration(ws, 'whatsapp')).off;
+  if (off) await setWhatsappOff(ws, false);
+  await testWhatsapp(ws, true).catch(async (e) => { if (off && !(e instanceof ApiError && e.status === 409)) await setWhatsappOff(ws, true); throw e; });
 }
 
 /* ---------- templates ---------- */

@@ -15,7 +15,9 @@ Without `DATABASE_URL`, development keeps its data in `.data/hq`.
 
 ## Deploy, step by step
 
-1. **Database.** Create a PostgreSQL project, for example on Supabase. Use the *transaction pooler* address (port 6543) as `DATABASE_URL` for the app. Keep the direct or session address (port 5432) for backups. Tables are created on first use, in the `hq` schema.
+Setting this up for the first time? Follow [the next stage](NEXT-STAGE.md): a private test site first, then the real accounts.
+
+1. **Database.** Create a PostgreSQL project, for example on Supabase. Use the *transaction pooler* address (port 6543) as `DATABASE_URL` for the app. Keep the direct or session address (port 5432) for backups. Connections over the internet are encrypted by themselves; `sslmode` in the address overrides this. Tables are created on first use, in the `hq` schema.
 2. **Host.** Import this repository in Vercel and add the variables below for Production. Use a separate database for previews, never the production one.
 3. **Address.** Attach your domain and set `HQ_PUBLIC_URL` to it. Salla, Meta and TikTok all need this address, so do it before connecting them.
 4. **Owner.** Open `/hq`, enter the setup token and create the owner account. Then remove `HQ_SETUP_TOKEN`.

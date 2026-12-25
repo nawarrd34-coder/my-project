@@ -95,7 +95,7 @@ before(async () => {
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
   const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   Object.assign(process.env, { SALLA_ACCOUNTS_BASE: base, SALLA_API_BASE: `${base}/salla`, WHATSAPP_GRAPH_BASE: `${base}/graph`, TIKTOK_API_BASE: base, ANTHROPIC_BASE_URL: `${base}/anthropic` });
-  if (process.env.DATABASE_URL) { const { default: pg } = await import('postgres'); const s = pg(process.env.DATABASE_URL, { onnotice: () => {} }); await s.unsafe('drop schema if exists hq cascade'); await s.end(); }
+  if (process.env.DATABASE_URL) { const { default: pg } = await import('postgres'); const { encryption } = await import('../src/hq/db/client'); const s = pg(process.env.DATABASE_URL, { ...encryption(process.env.DATABASE_URL), prepare: false, onnotice: () => {} }); await s.unsafe('drop schema if exists hq cascade'); await s.end(); }
   m = await import('./hq.modules');
   await m.employees.ensureWorkspace('live');
   for (const [p, v] of Object.entries<Record<string, string>>({ salla: { clientId: 'c', clientSecret: 's', webhookSecret: 'hook' }, whatsapp: { phoneNumberId: '42', businessAccountId: '43', accessToken: 'wa-token', appSecret: 'meta', verifyToken: 'v' }, tiktok: { clientKey: 'k', clientSecret: 's' } }))
@@ -837,4 +837,42 @@ test('Salla: access that is not identified yet cannot be replaced by another sto
   await m.store.saveTokens('live', 'salla', { access: 'revoked', refresh: 'used up', expiresAt: good.expiresAt }, undefined, {}); fake.salla.access = 'theirs';
   await deliver('salla', { ...theirs(999), again: true });
   assert.deepEqual([m.store.readTokens(await integ('salla'))!.access, (await integ('salla')).account.merchant], ['theirs', '999']);
+});
+
+test('Database: a server on the internet is always reached over an encrypted connection', async () => {
+  const { encryption } = await import('../src/hq/db/client');
+  for (const url of ['postgresql://postgres.ref:pw@aws-0-eu-central-1.pooler.supabase.com:6543/postgres', 'postgres://u:p@203.0.113.7/db', 'postgres://u:p@[2001:db8::1]:5432/db', 'postgres://u:p@a.example.com,b.example.com/db', 'postgres://u:p@db.example.com/db?application_name=hq'])
+    assert.deepEqual(encryption(url), { ssl: 'require' }, url);
+  // This computer or a private container network, and an address that says itself what it wants.
+  for (const url of ['postgres://postgres@127.0.0.1:5544/hq', 'postgres://postgres@localhost/hq', 'postgres://postgres@[::1]/hq', 'postgres://postgres@db:5432/hq', 'postgres://u:p@db.example.com/db?sslmode=verify-full', 'postgres://u:p@10.0.0.5/db?sslmode=disable'])
+    assert.deepEqual(encryption(url), {}, url);
+});
+
+test('WhatsApp: disconnecting forgets the token, and nothing is received, sent or asked until the owner connects again', async () => {
+  const values = { phoneNumberId: '42', businessAccountId: '43', accessToken: 'wa-token', appSecret: 'app-secret', verifyToken: 'v' };
+  await m.store.setDeliveryKey('live', false); await m.db.q(`delete from hq.settings where key = 'holder:whatsapp'`); fake.number = {};
+  await act('integration.save', { provider: 'whatsapp', values }); await act('integration.test', { provider: 'whatsapp' });
+  const text = (id: string) => wa([{ id, from: '9665', timestamp: String(Math.floor(Date.now() / 1000)), type: 'text', text: { body: 'hello' } }]);
+  await deliver('whatsapp', text('off-1')); assert.equal(await count('messages', `id = 'off-1'`), 1);
+  const c = (await m.db.one<{ conversation_id: string }>(`select conversation_id from hq.messages where id = 'off-1'`))!.conversation_id;
+
+  await act('integration.disconnect', { provider: 'whatsapp' });
+  assert.equal(m.store.credentials(await integ('whatsapp')).accessToken, undefined, 'the token is gone');
+  const sent = fake.sent.length;
+  await deliver('whatsapp', text('off-2')); assert.equal(await count('messages', `id = 'off-2'`), 0, 'nothing is received');
+  await assert.rejects(m.whatsapp.sendReply('live', c, 'hi', 'Owner'), /disconnected/); assert.equal(fake.sent.length, sent);
+
+  // A token set on the server can't be deleted from here, so it is not used either.
+  process.env.WHATSAPP_ACCESS_TOKEN = 'wa-token';
+  await assert.rejects(m.whatsapp.sendReply('live', c, 'hi', 'Owner'), /disconnected/); await deliver('whatsapp', text('off-3')); assert.equal(await count('messages', `id = 'off-3'`), 0);
+  delete process.env.WHATSAPP_ACCESS_TOKEN;
+
+  // A new token alone changes nothing, and neither does an attempt to connect that fails.
+  await act('integration.save', { provider: 'whatsapp', values });
+  await deliver('whatsapp', text('off-4')); assert.equal(await count('messages', `id = 'off-4'`), 0);
+  fake.number = { platform_type: 'ON_PREMISE' }; await assert.rejects(act('integration.test', { provider: 'whatsapp' }));
+  await deliver('whatsapp', text('off-5')); assert.equal(await count('messages', `id = 'off-5'`), 0);
+  fake.number = {}; await act('integration.test', { provider: 'whatsapp' });
+  await deliver('whatsapp', text('off-6')); assert.equal(await count('messages', `id = 'off-6'`), 1);
+  await m.whatsapp.sendReply('live', c, 'hi', 'Owner'); assert.equal(fake.sent.length, sent + 1);
 });

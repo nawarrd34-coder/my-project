@@ -8,7 +8,7 @@ import { SALLA_STATUSES, stageFor, syncSalla, testSalla, updateOrderStatus } fro
 import { disconnect, saveCredentials, setDeliveryKey, settlePrevious } from '../integrations/store';
 import { syncTiktok } from '../integrations/tiktok';
 import { retryEvent } from '../integrations/webhooks';
-import { importPhoneApp, listTemplates, sendReply, sendTemplate, testWhatsapp } from '../integrations/whatsapp';
+import { connectWhatsapp, importPhoneApp, listTemplates, sendReply, sendTemplate, testWhatsapp } from '../integrations/whatsapp';
 import { testAi } from '../reports/ai';
 import { saveReport } from '../reports/report';
 import type { Permission, Role } from '../types';
@@ -147,7 +147,7 @@ export const ACTIONS = {
   'integration.save': action('settings.manage', z.object({ provider, values: z.record(z.string(), z.string().max(4000)) }), async (s, i) => { liveOnly(s); await saveCredentials('live', i.provider, i.values); await audit('live', s.name, 'integration.credentials', i.provider, { fields: Object.keys(i.values).filter((k) => i.values[k]) }); }),
   'integration.test': action('settings.manage', z.object({ provider }), async (s, i) => {
     liveOnly(s);
-    if (i.provider === 'salla') await testSalla('live'); else if (i.provider === 'whatsapp') await testWhatsapp('live', true); else await syncTiktok('live');
+    if (i.provider === 'salla') await testSalla('live'); else if (i.provider === 'whatsapp') await connectWhatsapp('live'); else await syncTiktok('live');
     await audit('live', s.name, 'integration.test', i.provider);
     return { message: 'The connection works.' };
   }),

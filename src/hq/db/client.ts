@@ -20,10 +20,19 @@ interface Engine extends Db {
   exec(sql: string): Promise<void>;
 }
 
+/** The driver connects unencrypted unless told otherwise, and providers such as Supabase don't say so in the address they show. */
+export function encryption(url: string): { ssl?: 'require' } {
+  if (/[?&]ssl(mode|rootcert)?=/.test(url)) return {};
+  let host = '';
+  try { host = new URL(url).hostname; } catch { return { ssl: 'require' }; } // several hosts in one address
+  const local = host === '[::1]' || /^127\./.test(host) || (!host.startsWith('[') && !host.includes('.')); // this computer, or a name on a private container network
+  return local ? {} : { ssl: 'require' };
+}
+
 async function openPostgres(url: string): Promise<Engine> {
   const { default: postgres } = await import('postgres');
   // prepare:false keeps Supabase's transaction pooler (port 6543) working.
-  const sql = postgres(url, { prepare: false, max: 5, idle_timeout: 20, onnotice: () => {} });
+  const sql = postgres(url, { ...encryption(url), prepare: false, max: 5, idle_timeout: 20, onnotice: () => {} });
   type Runner = Pick<typeof sql, 'unsafe'>;
   const wrap = (r: Runner): Db => ({
     q: async <T,>(text: string, params: unknown[] = []) => [...(await r.unsafe(text, params as never[]))] as T[],
