@@ -118,7 +118,7 @@ export function assertSameOrigin(req: Request) {
 export function errorResponse(err: unknown): Response {
   if (err instanceof HttpError) return Response.json({ error: err.message }, { status: err.status });
   const name = err instanceof Error ? err.name : 'Error';
-  if (err instanceof Error && /DATABASE_URL|HQ_ENCRYPTION_KEY/.test(err.message)) return Response.json({ error: err.message }, { status: 503 });
+  if (err instanceof Error && /DATABASE_(URL|CA_CERT)|HQ_ENCRYPTION_KEY/.test(err.message)) return Response.json({ error: err.message }, { status: 503 });
   if (name === 'ZodError') return Response.json({ error: 'Some of the submitted values are not valid.' }, { status: 400 });
   console.error('[hq]', err instanceof Error ? `${name}: ${err.message}\n${err.stack}` : err);
   return Response.json({ error: 'Something went wrong on our side. It has been logged.' }, { status: 500 });

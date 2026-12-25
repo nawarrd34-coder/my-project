@@ -20,13 +20,26 @@ interface Engine extends Db {
   exec(sql: string): Promise<void>;
 }
 
-/** The driver connects unencrypted unless told otherwise, and providers such as Supabase don't say so in the address they show. */
-export function encryption(url: string): { ssl?: 'require' } {
-  if (/[?&]ssl(mode|rootcert)?=/.test(url)) return {};
-  let host = '';
-  try { host = new URL(url).hostname; } catch { return { ssl: 'require' }; } // several hosts in one address
-  const local = host === '[::1]' || /^127\./.test(host) || (!host.startsWith('[') && !host.includes('.')); // this computer, or a name on a private container network
-  return local ? {} : { ssl: 'require' };
+/**
+ * The driver connects unencrypted unless told otherwise. A server on the internet must be encrypted and prove who it is, by a public
+ * certificate or by DATABASE_CA_CERT (Supabase has its own authority). Anything weaker has to be asked for with sslmode or PGSSLMODE.
+ */
+export function encryption(url: string, env: Record<string, string | undefined> = process.env): { ssl?: 'verify-full' | { ca: string; rejectUnauthorized: true } } {
+  let host = '.'; // several hosts in one address can't be parsed, and are not this computer
+  try { host = new URL(url).hostname; } catch { /* keep */ }
+  if (host === '[::1]' || /^127\./.test(host) || (!host.startsWith('[') && !host.includes('.'))) return {}; // this computer, or a name on a private container network
+  const ca = env.DATABASE_CA_CERT?.replaceAll('\\n', '\n').trim();
+  if (ca) {
+    if (!ca.startsWith('-----BEGIN CERTIFICATE-----')) throw new Error('DATABASE_CA_CERT must hold the text of the certificate, beginning with -----BEGIN CERTIFICATE-----.');
+    return { ssl: { ca, rejectUnauthorized: true } };
+  }
+  return /[?&]ssl(mode|rootcert)?=/.test(url) || env.PGSSLMODE || env.PGSSL ? {} : { ssl: 'verify-full' };
+}
+
+/** Says what to do when the server could not prove who it is. */
+export function explainConnection(err: unknown): unknown {
+  const code = String((err as { code?: unknown } | null)?.code ?? '');
+  return /CERT|VERIFY|SELF_SIGNED/.test(code) ? new Error("The database could not prove its identity, so nothing was sent to it. Save your provider's CA certificate as DATABASE_CA_CERT and check the address in DATABASE_URL.", { cause: err }) : err;
 }
 
 async function openPostgres(url: string): Promise<Engine> {
@@ -95,7 +108,7 @@ export function db(): Promise<Engine> {
     return engine;
   })().catch((err) => {
     store.__hqDb = undefined;
-    throw err;
+    throw explainConnection(err);
   });
   return store.__hqDb;
 }

@@ -839,13 +839,23 @@ test('Salla: access that is not identified yet cannot be replaced by another sto
   assert.deepEqual([m.store.readTokens(await integ('salla'))!.access, (await integ('salla')).account.merchant], ['theirs', '999']);
 });
 
-test('Database: a server on the internet is always reached over an encrypted connection', async () => {
+test('Database: a server on the internet is always reached encrypted, and has to prove who it is', async () => {
   const { encryption } = await import('../src/hq/db/client');
-  for (const url of ['postgresql://postgres.ref:pw@aws-0-eu-central-1.pooler.supabase.com:6543/postgres', 'postgres://u:p@203.0.113.7/db', 'postgres://u:p@[2001:db8::1]:5432/db', 'postgres://u:p@a.example.com,b.example.com/db', 'postgres://u:p@db.example.com/db?application_name=hq'])
-    assert.deepEqual(encryption(url), { ssl: 'require' }, url);
-  // This computer or a private container network, and an address that says itself what it wants.
-  for (const url of ['postgres://postgres@127.0.0.1:5544/hq', 'postgres://postgres@localhost/hq', 'postgres://postgres@[::1]/hq', 'postgres://postgres@db:5432/hq', 'postgres://u:p@db.example.com/db?sslmode=verify-full', 'postgres://u:p@10.0.0.5/db?sslmode=disable'])
-    assert.deepEqual(encryption(url), {}, url);
+  const far = 'postgresql://postgres.ref:pw@aws-0-eu-central-1.pooler.supabase.com:6543/postgres', pem = '-----BEGIN CERTIFICATE-----\nabc\n-----END CERTIFICATE-----';
+  for (const url of [far, 'postgres://u:p@203.0.113.7/db', 'postgres://u:p@[2001:db8::1]:5432/db', 'postgres://u:p@a.example.com,b.example.com/db', 'postgres://u:p@db.example.com/db?application_name=hq'])
+    assert.deepEqual(encryption(url, {}), { ssl: 'verify-full' }, url);
+  // A provider with its own certificate authority. Some forms keep line breaks as \n.
+  for (const v of [pem, pem.replaceAll('\n', '\\n')]) assert.deepEqual(encryption(far, { DATABASE_CA_CERT: v }), { ssl: { ca: pem, rejectUnauthorized: true } });
+  assert.throws(() => encryption(far, { DATABASE_CA_CERT: '/path/to/file.crt' }), /DATABASE_CA_CERT/);
+  const { errorResponse } = await import('../src/hq/core/auth'), { explainConnection } = await import('../src/hq/db/client');
+  const said = async (e: unknown) => { const r = errorResponse(explainConnection(e)); return [r.status, ((await r.json()) as { error: string }).error] as const; };
+  for (const code of ['UNABLE_TO_VERIFY_LEAF_SIGNATURE', 'SELF_SIGNED_CERT_IN_CHAIN', 'ERR_TLS_CERT_ALTNAME_INVALID']) { const [s, m2] = await said(Object.assign(new Error('x'), { code })); assert.equal(s, 503); assert.match(m2, /DATABASE_CA_CERT/); }
+  const other = new Error('connection refused'); assert.equal(explainConnection(other), other);
+  // The address or the server's own settings say what they want.
+  for (const url of [`${far}?sslmode=require`, 'postgres://u:p@10.0.0.5/db?sslmode=disable']) assert.deepEqual(encryption(url, {}), {}, url);
+  assert.deepEqual(encryption(far, { PGSSLMODE: 'require' }), {}); assert.deepEqual(encryption(far, { PGSSL: 'require' }), {});
+  // This computer or a private container network.
+  for (const url of ['postgres://postgres@127.0.0.1:5544/hq', 'postgres://postgres@localhost/hq', 'postgres://postgres@[::1]/hq', 'postgres://postgres@db:5432/hq']) assert.deepEqual(encryption(url, {}), {}, url);
 });
 
 test('WhatsApp: disconnecting forgets the token, and nothing is received, sent or asked until the owner connects again', async () => {

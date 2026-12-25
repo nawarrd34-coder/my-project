@@ -65,7 +65,7 @@ App events, such as an uninstall, are sent without choosing them. `SALLA-KEY` co
 
 1. Create a project named `youthstudio-hq-test`. Region: **Central EU (Frankfurt)**. The region can't be changed later. The free plan is enough for testing.
 2. Let Supabase generate the database password, or use letters and digits only, so it fits in an address. Save it in a password manager.
-3. **Database > Settings > SSL Configuration:** turn on **Enforce SSL on incoming connections**.
+3. **Database > Settings > SSL Configuration:** turn on **Enforce SSL on incoming connections** and download the certificate there. With it the headquarters checks that it is really talking to your database.
 4. **Data API settings:** turn off **Automatically expose new tables**, and never add the schema `hq` to the exposed ones. The headquarters doesn't use the Data API.
 5. Press **Connect** and copy the **Transaction pooler** address (port 6543). Put the password in it. This is `DATABASE_URL`.
 
@@ -89,6 +89,7 @@ Pressing **Deploy** during the import puts code online at once. So the protectio
 | Name | Value | Type |
 |---|---|---|
 | `DATABASE_URL` | From step 5 | Secret |
+| `DATABASE_CA_CERT` | The whole text of the certificate file from step 3, including the BEGIN and END lines | Config |
 | `HQ_ENCRYPTION_KEY` | A random value from the password manager, 40 characters or more | Secret |
 | `CRON_SECRET` | Another random value, letters and digits | Secret |
 | `HQ_SETUP_TOKEN` | Another random value. Used once | Secret |
@@ -112,6 +113,7 @@ Anyone can read the code today. A search of its history for common key formats f
 | Tested on 25 December 2026 | Result |
 |---|---|
 | All headquarters tests through an encrypted connection pooler in transaction mode, the kind Supabase offers | Passed |
+| A database server with an unknown certificate or another name | Refused |
 | Webhook addresses with the protection key added: Meta's check, signed and unsigned messages | Signed ones accepted, unsigned ones refused |
 | The real Supabase, Vercel, Salla, Meta and TikTok | **Not yet.** That is what this stage is for |
 
