@@ -1,0 +1,97 @@
+'use client';
+import { useEffect, useState } from 'react';
+import { ROLE_PERMISSIONS } from '../core/permissions';
+import { ROSTER } from '../core/roster';
+import type { settingsView } from '../core/views';
+import { ago, date, ROLES, useHq, useLive } from './client';
+import { Btn, Card, Empty, Field, Form, Tabs, Tag } from './kit';
+import { Audit } from './offices';
+
+type Data = Awaited<ReturnType<typeof settingsView>>;
+type Integ = Data['integrations'][number];
+const TITLE = { salla: 'Salla', whatsapp: 'WhatsApp Business Platform', tiktok: 'TikTok' };
+
+export function SettingsView() {
+  const { can, query } = useHq(), { data, error } = useLive<Data>(can('settings.manage') ? 'settings' : null, ['integrations', 'settings', 'employees']);
+  const [tab, setTab] = useState<'integrations' | 'rules' | 'team' | 'ai' | 'notify' | 'account' | 'log'>((query.get('tab') as 'team') ?? (can('settings.manage') ? 'integrations' : 'account'));
+  const own = !can('settings.manage');
+  if (!own && !data) return <Empty>{error ?? 'Loading…'}</Empty>;
+  return (
+    <>
+      <Tabs label="Settings" value={tab} set={setTab} items={own ? [{ id: 'account', label: 'Account' }, { id: 'notify', label: 'Notifications' }] : [{ id: 'integrations', label: 'Integrations' }, { id: 'rules', label: 'Rules' }, { id: 'team', label: 'People and roles' }, { id: 'ai', label: 'AI and branding' }, { id: 'notify', label: 'Notifications' }, { id: 'account', label: 'Account' }, { id: 'log', label: 'Audit log' }]} />
+      {tab === 'integrations' && data && <Integrations d={data} />}{tab === 'rules' && data && <Rules d={data} />}{tab === 'team' && data && <People d={data} />}{tab === 'ai' && data && <Ai d={data} />}{tab === 'notify' && <Notify />}{tab === 'account' && <Account />}{tab === 'log' && data && (data.audit.length ? <Audit rows={data.audit as never} /> : <Empty>Nothing is recorded yet.</Empty>)}
+    </>
+  );
+}
+
+const Copy = ({ label, value }: { label: string; value: string }) => { const { toast } = useHq(); return <div className="hq-copyline"><span>{label}</span><code>{value}</code><Btn small run={() => navigator.clipboard.writeText(value).then(() => toast('ok', 'Copied.'), () => toast('error', 'The browser blocked copying. Select the text instead.'))}>Copy</Btn></div>; };
+function Integrations({ d }: { d: Data }) {
+  const { state } = useHq();
+  if (state.workspace === 'demo') return <Card title="This is the demo workspace"><p className="hq-copy">Its data is generated and no platform is connected to it. Switch to the live workspace from the account menu to connect Salla, WhatsApp and TikTok.</p></Card>;
+  return <>{d.integrations.map((i) => <Integration key={i.provider} i={i} origin={d.origin} />)}</>;
+}
+function Integration({ i, origin }: { i: Integ; origin: string }) {
+  const { act, toast } = useHq(), p = i.provider, on = i.status === 'connected' || i.status === 'error', oauth = p !== 'whatsapp', [ask, setAsk] = useState(false);
+  return (
+    <Card title={TITLE[p]} aside={<Tag tone={i.status === 'connected' ? 'ok' : i.status === 'error' ? 'bad' : 'warn'}>{i.status === 'connected' ? `Connected${i.account ? `: ${i.account}` : ''}` : i.status === 'error' ? 'Failing' : i.missing.length ? 'Needs details' : 'Ready to connect'}</Tag>}>
+      {i.missing.length > 0 && <p className="hq-copy">Still missing: {i.missing.join(', ')}.</p>}{i.error && <p className="hq-copy bad">{i.error} ({ago(i.errorAt)})</p>}
+      {on && <p className="hq-copy dim">Last sync {ago(i.lastSync)}, last webhook {ago(i.lastEvent)}.{i.tokenExpires && ` Access renews by itself before ${date(i.tokenExpires)}.`}</p>}
+      {i.missingScopes.length > 0 && <p className="hq-copy bad">Permissions not granted: {i.missingScopes.map((s) => `${s.scope} (${s.gives.toLowerCase()})`).join(', ')}.</p>}
+      <Form label="Save details" kind="soft" onSave={async (v) => { const r = await act('integration.save', { provider: p, values: v }); if (r !== undefined) toast('ok', 'Saved, encrypted.'); return r; }}>
+        <div className="hq-grid">{i.fields.map((f) => <Field key={f.key} label={f.label} hint={f.fromEnv ? `Set by ${f.env} on the server` : f.hint}><input name={f.key} type={f.secret ? 'password' : 'text'} autoComplete="off" disabled={f.fromEnv} placeholder={f.set ? (f.value ?? 'Saved. Type to replace') : 'Not set'} /></Field>)}</div></Form>
+      {p === 'salla' && <><Copy label="Callback URL" value={`${origin}/api/hq/oauth/salla/callback`} /><Copy label="Webhook URL" value={`${origin}/api/webhooks/salla`} /><p className="hq-copy dim">In Salla Partners choose the scopes Orders (read and write), Products (read) and offline access, set the webhook security strategy to Signature, and subscribe to order.created, order.updated, order.status.updated, order.cancelled, order.refunded, product.updated and product.quantity.low.</p></>}
+      {p === 'whatsapp' && <><Copy label="Webhook URL" value={`${origin}/api/webhooks/whatsapp`} /><p className="hq-copy dim">In the Meta app open WhatsApp &gt; Configuration, enter this URL with your verify token, and subscribe to messages (and smb_message_echoes if the phone app is still in use).</p></>}
+      {p === 'tiktok' && <><Copy label="Redirect URI" value={`${origin}/api/hq/oauth/tiktok/callback`} /><p className="hq-copy dim">The TikTok app needs Login Kit with user.info.basic, user.info.stats and video.list. The last two are reviewed by TikTok before they work for a public account.</p></>}
+      <div className="hq-row wrap">
+        {oauth && <a className={`hq-btn main ${i.missing.filter((m) => m !== 'Webhook secret').length ? 'off' : ''}`} aria-disabled={i.missing.filter((m) => m !== 'Webhook secret').length > 0} href={i.missing.filter((m) => m !== 'Webhook secret').length ? undefined : `/api/hq/oauth/${p}/start`}>{on ? 'Connect again' : `Connect ${TITLE[p]}`}</a>}
+        {(on || p === 'whatsapp') && <Btn run={async () => { const r = await act<{ message: string }>('integration.test', { provider: p }); if (r) toast('ok', r.message); }} disabled={!!i.missing.filter((m) => !/secret|verify/i.test(m)).length}>{on ? 'Test connection' : 'Connect and test'}</Btn>}
+        {on && (ask ? <><span className="hq-copy">Stop syncing and forget the access?</span><Btn kind="danger" run={() => act('integration.disconnect', { provider: p }).then(() => setAsk(false))}>Disconnect</Btn><Btn kind="ghost" run={() => setAsk(false)}>Keep</Btn></> : <Btn kind="ghost" run={() => setAsk(true)}>Disconnect</Btn>)}
+      </div>
+    </Card>
+  );
+}
+
+const NUMS = [['delayNewHours', 'New order waits more than, hours'], ['delayInProgressHours', 'In progress more than, hours'], ['delayReadyHours', 'Ready but not shipped more than, hours'], ['delayShippedHours', 'In delivery more than, hours'], ['replyMinutes', 'WhatsApp reply target, minutes'], ['lowStock', 'Low stock at or below, units']] as const;
+const SLUGS = [['payment_pending', 'Awaiting payment', 'awaiting_payment'], ['under_review', 'Under review', 'new'], ['in_progress', 'In progress', 'in_progress'], ['completed', 'Processed (Salla: completed)', 'ready'], ['shipped', 'Shipped', 'shipped'], ['delivering', 'Out for delivery', 'shipped'], ['delivered', 'Delivered', 'completed'], ['canceled', 'Cancelled', 'cancelled'], ['restoring', 'Return in progress', 'refunded'], ['restored', 'Returned', 'refunded']];
+const STAGES = [['awaiting_payment', 'Awaiting payment'], ['new', 'Awaiting processing'], ['in_progress', 'In progress'], ['ready', 'Ready'], ['shipped', 'Shipped'], ['completed', 'Completed'], ['cancelled', 'Cancelled'], ['refunded', 'Returned or refunded']];
+function Rules({ d }: { d: Data }) {
+  const { act, toast } = useHq(), s = d.settings, done = (r: unknown) => { if (r !== undefined) toast('ok', 'Saved. The agents checked everything again with the new rules.'); return undefined; };
+  return <>
+    <Card title="When the agents open a task"><Form label="Save rules" onSave={(v) => act('settings.save', { ...Object.fromEntries(NUMS.map(([k]) => [k, Number(v[k])])), websiteUrl: v.websiteUrl.trim() }).then(done)}>
+      <div className="hq-grid">{NUMS.map(([k, l]) => <Field key={k} label={l}><input name={k} type="number" min={k === 'lowStock' ? 0 : 1} defaultValue={s[k]} required /></Field>)}<Field label="Website to watch" hint="Checked about once a minute while the headquarters is open"><input name="websiteUrl" type="url" placeholder="https://" defaultValue={s.websiteUrl} /></Field></div></Form></Card>
+    <Card title="How Salla statuses are read"><p className="hq-copy">If your store uses a status differently, change the stage it belongs to here.</p><Form label="Save mapping" onSave={(v) => act('settings.save', { stageOverrides: Object.fromEntries(SLUGS.filter(([k, , def]) => v[k] !== def).map(([k]) => [k, v[k]])) }).then(done)}><div className="hq-grid">{SLUGS.map(([k, l, def]) => <Field key={k} label={l}><select name={k} defaultValue={s.stageOverrides[k] ?? def}>{STAGES.map(([id, t]) => <option key={id} value={id}>{t}</option>)}</select></Field>)}</div></Form></Card>
+  </>;
+}
+
+function People({ d }: { d: Data }) {
+  const { act, toast, state } = useHq(), users = d.users as { id: string; email: string; name: string; role: string; active: boolean }[], emps = d.employees as { id: string; user_id: string | null }[];
+  return <>
+    <Card title="Accounts"><div className="hq-scroll"><table><thead><tr><th>Name</th><th>Email</th><th>Role</th><th>Access</th></tr></thead><tbody>{users.map((u) => { const me = u.email === state.user.email; return <tr key={u.id}><td dir="auto">{u.name}</td><td>{u.email}</td><td><select aria-label={`Role of ${u.name}`} value={u.role} disabled={me} onChange={(e) => act('user.update', { id: u.id, role: e.target.value }).then(() => state && toast('ok', 'Role changed.'))}>{ROLES.map((r) => <option key={r.id} value={r.id}>{r.label}</option>)}</select></td><td>{me ? 'You' : <Btn small run={() => act('user.update', { id: u.id, active: !u.active })}>{u.active ? 'Turn off' : 'Turn on'}</Btn>}</td></tr>; })}</tbody></table></div></Card>
+    <Card title="Add a person"><Form label="Create account" onSave={async (v) => { const r = await act('user.add', v); if (r !== undefined) toast('ok', 'Account created. Give them the password in person.'); return r; }}><div className="hq-grid"><Field label="Name"><input name="name" required maxLength={80} /></Field><Field label="Email"><input name="email" type="email" required autoComplete="off" /></Field><Field label="Role"><select name="role" defaultValue="support">{ROLES.map((r) => <option key={r.id} value={r.id}>{r.label}</option>)}</select></Field><Field label="First password" hint="At least 10 characters"><input name="password" type="password" minLength={10} required autoComplete="new-password" /></Field></div></Form></Card>
+    <Card title="Who is who in the building"><p className="hq-copy">Link an account to a position and the character comes online when that person signs in.</p><div className="hq-grid">{ROSTER.filter((r) => r.kind === 'person').map((r) => <Field key={r.id} label={r.role}><select value={emps.find((e) => e.id === r.id)?.user_id ?? ''} onChange={(e) => act('employee.link', { id: r.id, userId: e.target.value || null })}><option value="">Nobody</option>{users.map((u) => <option key={u.id} value={u.id}>{u.name}</option>)}</select></Field>)}</div></Card>
+    <Card title="What each role can do"><div className="hq-scroll"><table><tbody>{ROLES.map((r) => <tr key={r.id}><th>{r.label}</th><td>{r.id === 'owner' ? 'Everything' : ROLE_PERMISSIONS[r.id].map((p) => PERM[p]).join(', ')}</td></tr>)}</tbody></table></div></Card>
+  </>;
+}
+const PERM: Record<string, string> = { 'orders.read': 'see orders', 'orders.customers': 'see customer details', 'orders.write': 'request order changes', 'whatsapp.read': 'see conversations', 'whatsapp.reply': 'reply to customers', 'social.read': 'see TikTok results', 'finance.read': 'see finance', 'finance.write': 'record expenses', 'tasks.read': 'see tasks', 'tasks.write': 'work on tasks', 'approvals.decide': 'approve', 'reports.read': 'read reports', 'meetings.run': 'run meetings', 'it.read': 'see systems', 'audit.read': 'read the audit log', 'settings.manage': 'change settings' };
+
+function Ai({ d }: { d: Data }) {
+  return <>
+    <Card title="AI" aside={<Tag tone={d.aiReady ? 'ok' : 'warn'}>{d.aiReady ? 'On' : 'Off'}</Tag>}><p className="hq-copy">{d.aiReady ? 'AI writes report summaries, reply drafts, task recommendations and answers in the meeting room.' : 'Set ANTHROPIC_API_KEY on the server to turn it on. Until then reports have no written summary, reply drafts use a template, and the assistant answers a fixed set of questions straight from the records.'}</p><ul className="hq-list"><li>It never sends a message, changes an order, or approves anything.</li><li>A customer’s stored phone number is never sent to it. Customer names and messages are sent only when someone asks for a reply draft, a recommendation, or who is waiting.</li><li>HQ_AI=off turns it off without removing the key.</li></ul></Card>
+    <Card title="Branding">{/* eslint-disable-next-line @next/next/no-img-element */}<img src="/brand/youth-studio-mark.png" alt="YouthStudio" className="hq-brandmark" /><p className="hq-copy">The logo is the file already in this project. The rooms and characters come from the visual references. Both live in the public folder and are replaced there.</p></Card>
+  </>;
+}
+export const NOTIFY_KEY = 'hq-notify';
+function Notify() {
+  const { toast } = useHq(), [on, setOn] = useState(false);
+  useEffect(() => setOn(localStorage.getItem(NOTIFY_KEY) === '1' && Notification?.permission === 'granted'), []);
+  return <Card title="Notifications on this device"><p className="hq-copy">New approvals and urgent tasks always appear inside the headquarters. You can also get a system notification while this tab is open in the background.</p><Btn kind={on ? 'soft' : 'main'} run={async () => { if (on) { localStorage.removeItem(NOTIFY_KEY); setOn(false); return; } if (!('Notification' in window)) return toast('error', 'This browser has no notifications.'); if ((await Notification.requestPermission()) !== 'granted') return toast('error', 'The browser did not allow notifications.'); localStorage.setItem(NOTIFY_KEY, '1'); setOn(true); toast('ok', 'Notifications are on.'); }}>{on ? 'Turn off' : 'Turn on'}</Btn></Card>;
+}
+function Account() {
+  const { state, act } = useHq(), [ask, setAsk] = useState(false), to = state.workspace === 'demo' ? 'live' : 'demo';
+  const sw = async () => { if ((await act('workspace.switch', { to })) !== undefined) location.assign('/hq'); };
+  return <>
+    <Card title={state.user.name}><p className="hq-copy">{state.user.email} · {ROLES.find((r) => r.id === state.user.role)?.label}</p></Card>
+    <Card title="Workspace"><p className="hq-copy">You are in the {state.workspace} workspace. {to === 'demo' ? 'The demo workspace holds generated data in the same offices, kept apart from the real company.' : 'The live workspace only shows data from your own connected accounts.'}</p>
+      <div className="hq-row wrap"><Btn kind="main" run={sw}>Switch to {to}</Btn>{state.workspace === 'demo' && state.user.role === 'owner' && (ask ? <><Btn kind="danger" run={() => act('demo.reset', { seed: true }).then(() => setAsk(false))}>Replace all demo data</Btn><Btn kind="ghost" run={() => setAsk(false)}>Cancel</Btn></> : <Btn run={() => setAsk(true)}>Reset demo data</Btn>)}</div></Card>
+  </>;
+}

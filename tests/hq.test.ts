@@ -311,3 +311,25 @@ test('demo data stays in the demo workspace and simulations use the real pipelin
 test('background tick runs once per window', async () => {
   assert.ok((await m.tick.tick('live')).includes('ran agent checks')); assert.deepEqual(await m.tick.tick('live'), []);
 });
+
+test('no comparison is made with a period our records do not cover', async () => {
+  const { salla } = await m.metrics.coverage('live'); assert.ok(salla);
+  const from = new Date(salla!.getTime() - 5 * 86_400_000), to = new Date(salla!.getTime() + 86_400_000);
+  const b = await m.metrics.baseline('live', from, to);
+  assert.equal(b.startsLate.salla, salla!.toISOString()); assert.equal(b.orders.sales, null); assert.equal(b.finance.estimatedProfit, null);
+  const inside = await m.metrics.baseline('live', new Date(salla!.getTime() + 1), new Date());
+  assert.equal(inside.startsLate.salla, null); assert.equal(typeof inside.orders.sales, 'number');
+});
+
+test('every employee has a place for every state, and walks along the halls', () => {
+  const W = m.world, ids = Object.keys(W.DESK), states = ['working', 'available', 'needs_approval', 'blocked', 'in_meeting', 'offline'] as const;
+  for (const id of ids) for (const a of states) {
+    const p = W.spotFor(id, a, ids); assert.ok(p.x > 0 && p.x < W.WORLD.w && p.y > 0 && p.y < W.WORLD.h, `${id} ${a}`);
+    for (const b of states) {
+      const to = W.spotFor(id, b, ids), path = W.pathBetween(p, to); let at = { x: p.x, y: p.y };
+      for (const n of path) { assert.ok(Math.abs(n.x - at.x) < 1 || Math.abs(n.y - at.y) < 1, `${id} ${a}>${b} walks diagonally`); at = n; }
+      assert.ok(Math.abs(at.x - to.x) < 1 && Math.abs(at.y - to.y) < 1, `${id} ${a}>${b} arrives`);
+    }
+  }
+  const seats = ids.map((id) => W.spotFor(id, 'in_meeting', ids)); assert.equal(new Set(seats.map((s) => `${s.x},${s.y}`)).size, ids.length, 'nobody shares a chair');
+});

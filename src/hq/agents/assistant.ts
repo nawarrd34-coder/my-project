@@ -21,6 +21,7 @@ async function safeMetrics(s: Session, from: Date, to: Date) {
   const rows = await q<{ provider: Provider; status: string; last_sync_at: string | null; last_event_at: string | null }>('select provider, status, last_sync_at, last_event_at from hq.integrations where workspace = $1', [s.workspace]);
   const state = (p: Provider) => { const r = rows.find((x) => x.provider === p); return r?.last_sync_at || r?.last_event_at || r?.status === 'connected' ? null : 'not connected'; };
   return {
+    recordsStart: m.startsLate,
     orders: can(s.role, 'orders.read') ? state('salla') ?? m.orders : 'not allowed for this role',
     whatsapp: can(s.role, 'whatsapp.read') ? state('whatsapp') ?? m.whatsapp : 'not allowed for this role',
     tiktok: can(s.role, 'social.read') ? state('tiktok') ?? m.tiktok : 'not allowed for this role',

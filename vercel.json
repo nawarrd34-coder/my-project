@@ -1,0 +1,6 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "schedules": {
+    "hq-reconcile": { "schedule": "*/15 * * * *", "path": "/api/hq/cron", "requestMethod": "GET" }
+  }
+}

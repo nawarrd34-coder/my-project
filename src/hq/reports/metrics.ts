@@ -13,6 +13,8 @@ import type { Workspace } from '../types';
  *  response rate   answered turns / all turns that started in the period
  */
 export interface Metrics {
+  /** When our records start, if that is after the start of this period: the totals then miss part of it. */
+  startsLate: { salla: string | null; whatsapp: string | null };
   orders: { total: number; sales: number; refunds: number; revenue: number; average: number | null; paid: number; cancelled: number; refunded: number };
   whatsapp: { incoming: number; outgoing: number; conversations: number; turns: number; answered: number; rate: number | null; avgSeconds: number | null; medianSeconds: number | null };
   tiktok: { views: number | null; followers: number | null; followerGain: number | null; published: number; viewsFrom: string | null };
@@ -20,9 +22,28 @@ export interface Metrics {
   finance: { expenses: number; marketing: number; costOfGoods: number; entries: number; estimatedProfit: number | null };
 }
 
+/** Salla is read back a limited number of days and WhatsApp has no history before it was connected. */
+export async function coverage(ws: Workspace): Promise<{ salla: Date | null; whatsapp: Date | null }> {
+  const r = await one<{ from: string | null; done: boolean | null; first: string | null; msg: string | null }>(
+    `select cursor->>'from' as from, (cursor->>'backfillDone')::boolean as done,
+      (select min(created_at) from hq.orders where workspace = $1) as first, (select min(at) from hq.messages where workspace = $1) as msg
+     from hq.integrations where workspace = $1 and provider = 'salla'`, [ws]);
+  return { salla: r?.done && r.from ? new Date(`${r.from}T00:00:00+03:00`) : r?.first ? new Date(r.first) : null, whatsapp: r?.msg ? new Date(r.msg) : null };
+}
+
+/** A period to compare with. Whatever our records only cover in part is left empty, so no change is computed from it. */
+export async function baseline(ws: Workspace, from: Date, to: Date): Promise<Metrics> {
+  const m = await metrics(ws, from, to), empty = <T extends object>(o: T) => Object.fromEntries(Object.keys(o).map((k) => [k, null])) as unknown as T;
+  return {
+    ...m, orders: m.startsLate.salla ? empty(m.orders) : m.orders, whatsapp: m.startsLate.whatsapp ? empty(m.whatsapp) : m.whatsapp,
+    finance: { ...m.finance, estimatedProfit: m.startsLate.salla ? null : m.finance.estimatedProfit },
+  };
+}
+
 export async function metrics(ws: Workspace, from: Date, to: Date): Promise<Metrics> {
   const p = [ws, from.toISOString(), to.toISOString()];
-  const [o, m, t, soc, vids, tk, ex] = await Promise.all([
+  const [cover, o, m, t, soc, vids, tk, ex] = await Promise.all([
+    coverage(ws),
     one<Record<string, number>>(
       `select count(*)::int as total,
         count(*) filter (where stage not in ('awaiting_payment','cancelled'))::int as paid,
@@ -54,7 +75,9 @@ export async function metrics(ws: Workspace, from: Date, to: Date): Promise<Metr
   const a = soc[0], z = soc[soc.length - 1];
   const diff = (k: 'views' | 'followers') => (soc.length > 1 && a[k] !== null && z[k] !== null ? Math.max(k === 'views' ? 0 : -Infinity, z[k]! - a[k]!) : null);
   const revenue = o!.sales - o!.refunds;
+  const late = (d: Date | null) => (d && d > from ? d.toISOString() : null);
   return {
+    startsLate: { salla: late(cover.salla), whatsapp: late(cover.whatsapp) },
     orders: { total: o!.total, paid: o!.paid, sales: o!.sales, refunds: o!.refunds, revenue, average: o!.paid ? o!.sales / o!.paid : null, cancelled: o!.cancelled, refunded: o!.refunded },
     whatsapp: { incoming: m!.incoming, outgoing: m!.outgoing, conversations: m!.conversations, turns: t!.turns!, answered: t!.answered!, rate: t!.turns ? t!.answered! / t!.turns : null, avgSeconds: t!.avg, medianSeconds: t!.median },
     tiktok: { views: diff('views'), followers: z?.followers ?? null, followerGain: diff('followers'), published: vids!.n, viewsFrom: a?.day ?? null },

@@ -3,7 +3,7 @@ import { audit, publish } from '../core/events';
 import { lastComplete, periodFor, type Period } from '../core/time';
 import type { MeetingKind, Provider, Workspace } from '../types';
 import { narrate } from './ai';
-import { backlog, metrics, type Backlog, type Metrics } from './metrics';
+import { backlog, baseline, metrics, type Backlog, type Metrics } from './metrics';
 
 export interface Line { label: string; value: string; raw: number | null; prev: number | null; change: number | null; good: 'up' | 'down' | null; source: string; missing?: string }
 export interface ReportData {
@@ -23,7 +23,7 @@ export const change = (a: number | null, b: number | null) => (a === null || b =
 
 export async function buildReport(ws: Workspace, kind: MeetingKind, p: Period, partial: boolean): Promise<ReportData> {
   const [cur, prev, bl, integ, issues, wins] = await Promise.all([
-    metrics(ws, p.from, p.to), metrics(ws, p.prevFrom, p.prevTo), backlog(ws),
+    metrics(ws, p.from, p.to), baseline(ws, p.prevFrom, p.prevTo), backlog(ws),
     q<{ provider: Provider; status: string; last_sync_at: string | null; last_event_at: string | null }>('select provider, status, last_sync_at, last_event_at from hq.integrations where workspace = $1 order by provider', [ws]),
     q<{ id: string; title: string; description: string; priority: string }>(
       `select id, title, description, priority from hq.tasks where workspace = $1 and status <> 'completed' and (priority in ('urgent','high') or status = 'needs_approval' or due_at < now())

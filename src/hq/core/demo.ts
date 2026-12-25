@@ -51,11 +51,11 @@ export async function seedDemo() {
   await pool(Array.from({ length: 40 }, (_, i) => i), async (c) => {
     const rr = prng(900 + c), id = `9665000000${String(c).padStart(2, '0')}`; let n = 0;
     for (let turn = 1 + Math.floor(rr() * 4); turn > 0; turn--) {
-      const last = turn === 1, t0 = last && c < 9 ? now - [6, 22, 48, 95, 190, 420, 1500, 11, 34][c] * 60_000 : now - (turn * 5 + rr() * 5) * DAY * (c % 3 === 0 ? 0.35 : 1);
+      const last = turn === 1, t0 = last && c < 9 ? now - [6, 22, 48, 95, 190, 420, 1500, 11, 34][c] * 60_000 : last && c < 34 ? now - (0.4 + (c - 9) * 1.5 + rr()) * 3_600_000 : now - (turn * 5 + rr() * 5) * DAY * (c % 3 === 0 ? 0.35 : 1);
       const body = last && c === 3 ? 'المنتج وصل مكسور وأبغى حل' : last && c === 5 ? 'أبغى استرجاع المبلغ لو سمحتوا' : ASK[Math.floor(rr() * ASK.length)];
       await recordInbound(WS, { id: `demo-m${c}-${n++}`, customer: id, phone: id, name: NAMES[c % NAMES.length], type: 'text', body, at: new Date(t0) });
       if (rr() < 0.3) await recordInbound(WS, { id: `demo-m${c}-${n++}`, customer: id, phone: id, name: NAMES[c % NAMES.length], type: 'text', body: '؟', at: new Date(t0 + 60_000) });
-      if (!(last && c < 9)) await recordOutbound(WS, { id: `demo-m${c}-${n++}`, customer: id, type: 'text', body: REPLY[Math.floor(rr() * REPLY.length)], at: new Date(t0 + (2 + rr() ** 3 * 160) * 60_000), by: ['Noura (demo)', 'Fahad (demo)'][c % 2] });
+      if (!(last && c < 9)) await recordOutbound(WS, { id: `demo-m${c}-${n++}`, customer: id, type: 'text', body: REPLY[Math.floor(rr() * REPLY.length)], at: new Date(t0 + (2 + rr() ** 3 * (last ? 20 : 160)) * 60_000), by: ['Noura (demo)', 'Fahad (demo)'][c % 2] });
     }
     if (c > 18) await q(`update hq.conversations set status = 'closed', closed_at = now() where workspace = 'demo' and id = $1`, [id]);
     await q(`update hq.conversations set assigned_to = $2 where workspace = 'demo' and id = $1`, [id, ['Noura (demo)', 'Fahad (demo)'][c % 2]]);
@@ -98,7 +98,7 @@ export async function simulate(kind: (typeof SIMULATIONS)[number]): Promise<stri
     await push('whatsapp', { object: 'whatsapp_business_account', entry: [{ id: 'demo', changes: [{ field: 'messages', value: { metadata: { phone_number_id: 'demo' }, contacts: [{ wa_id: from, profile: { name: NAMES[c % NAMES.length] } }], messages: [{ id: `demo-in-${n}`, from, timestamp: String(Math.floor(n / 1000)), type: 'text', text: { body: ASK[n % ASK.length] } }] } }] }] });
     msg = 'A demo customer message arrived through the WhatsApp webhook handler.';
   } else {
-    await q(kind === 'outage' ? `update hq.integrations set status = 'error', last_error = 'Demo outage: Salla answered 503', last_error_at = now() where workspace = 'demo' and provider = 'salla'` : `update hq.integrations set status = 'connected', last_error = null, last_sync_at = now() where workspace = 'demo'`);
+    await q(kind === 'outage' ? `update hq.integrations set status = 'error', last_error = 'Demo outage: Salla answered 503.', last_error_at = now() where workspace = 'demo' and provider = 'salla'` : `update hq.integrations set status = 'connected', last_error = null, last_sync_at = now() where workspace = 'demo'`);
     await publish(WS, 'integrations', 'employees');
     msg = kind === 'outage' ? 'The demo Salla connection is now failing.' : 'The demo connections work again.';
   }

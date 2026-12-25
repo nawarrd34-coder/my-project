@@ -3,7 +3,7 @@ import { delayedOrders, delayLimit, median, type VideoRow } from '../agents/rule
 import { missingScopes } from '../integrations/tiktok';
 import { CREDENTIAL_FIELDS, credentials, missingCredentials, type IntegrationRow } from '../integrations/store';
 import { aiReady } from '../reports/ai';
-import { backlog, metrics, type Metrics } from '../reports/metrics';
+import { backlog, baseline, metrics, type Metrics } from '../reports/metrics';
 import { change } from '../reports/report';
 import type { Provider, Task, Workspace } from '../types';
 import type { Session } from './auth';
@@ -32,7 +32,7 @@ export const integrationRows = (ws: Workspace) => q<IntegrationRow>('select * fr
 export async function stateView(s: Session) {
   const ws = s.workspace, p = periodFor('daily', new Date());
   const [employees, rows, cur, prev, tasks, bl, meeting] = await Promise.all([
-    listEmployees(ws), integrationRows(ws), metrics(ws, p.from, p.to), metrics(ws, p.prevFrom, p.prevTo),
+    listEmployees(ws), integrationRows(ws), metrics(ws, p.from, p.to), baseline(ws, p.prevFrom, p.prevTo),
     can(s.role, 'tasks.read') ? listTasks(ws, visibleDepartments(s.role), 60) : [], backlog(ws),
     one<{ id: string; kind: string; report_id: string | null; started_at: string; started_by: string | null }>(`select id, kind, report_id, started_at, started_by from hq.meetings where workspace = $1 and status = 'running' order by started_at desc limit 1`, [ws]),
   ]);
@@ -63,7 +63,7 @@ const compare = async (ws: Workspace) => {
   const out = {} as Record<'daily' | 'weekly' | 'monthly', { cur: Metrics; prev: Metrics }>;
   await Promise.all((['daily', 'weekly', 'monthly'] as const).map(async (k) => {
     const p = periodFor(k, now);
-    const [cur, prev] = await Promise.all([metrics(ws, p.from, p.to), metrics(ws, p.prevFrom, p.prevTo)]);
+    const [cur, prev] = await Promise.all([metrics(ws, p.from, p.to), baseline(ws, p.prevFrom, p.prevTo)]);
     out[k] = { cur, prev };
   }));
   return out;
@@ -161,7 +161,7 @@ async function finance(s: Session) {
   const months = Array.from({ length: 6 }, (_, i) => monthStart(now, i - 5));
   const [cmp, expenses, series] = await Promise.all([
     compare(ws), q(`select id, category, amount::float8 as amount, note, to_char(spent_on,'YYYY-MM-DD') as spent_on, created_by from hq.expenses where workspace = $1 order by spent_on desc, created_at desc limit 60`, [ws]),
-    Promise.all(months.map(async (m, i) => { const x = await metrics(ws, m, months[i + 1] ?? now); return { month: dayKey(m).slice(0, 7), sales: x.orders.sales, refunds: x.orders.refunds, revenue: x.orders.revenue, expenses: x.finance.expenses, profit: x.finance.estimatedProfit }; })),
+    Promise.all(months.map(async (m, i) => { const x = await metrics(ws, m, months[i + 1] ?? now), part = !!x.startsLate.salla; return { month: dayKey(m).slice(0, 7), revenue: part && !x.orders.total ? null : x.orders.revenue, partial: part, expenses: x.finance.expenses, profit: x.finance.estimatedProfit }; })),
   ]);
   const byCat = await q(`select category, sum(amount)::float8 as amount from hq.expenses where workspace = $1 and spent_on >= $2::date group by 1 order by 2 desc`, [ws, dayKey(monthStart(now))]);
   return { compare: cmp, expenses, series, byCategory: byCat, canWrite: can(s.role, 'finance.write') };
@@ -180,7 +180,7 @@ export async function boardView(s: Session) {
 async function intelligence(s: Session) {
   const ws = s.workspace, now = Date.now();
   const [a, b, bl, rows, issues] = await Promise.all([
-    metrics(ws, new Date(now - 7 * DAY), new Date(now)), metrics(ws, new Date(now - 14 * DAY), new Date(now - 7 * DAY)), backlog(ws), integrationRows(ws),
+    metrics(ws, new Date(now - 7 * DAY), new Date(now)), baseline(ws, new Date(now - 14 * DAY), new Date(now - 7 * DAY)), backlog(ws), integrationRows(ws),
     q<{ rule: string | null; department: string; n: number; overdue: number }>(`select rule, department, count(*)::int as n, count(*) filter (where due_at < now())::int as overdue from hq.tasks where workspace = $1 and status <> 'completed' group by 1,2 order by n desc limit 5`, [ws]),
   ]);
   const best = await one<{ title: string | null; views: number; url: string | null }>(`select title, views::float8 as views, url from hq.social_videos where workspace = $1 and created_at > now() - interval '30 days' order by likes + comments + shares desc limit 1`, [ws]);
