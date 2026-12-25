@@ -3,7 +3,7 @@ import { one, q, tx } from '../db/client';
 import { publish } from '../core/events';
 import type { Workspace } from '../types';
 import { ApiError, apiFetch } from './http';
-import { credentials, getIntegration, markConnected, markError, markSynced, patchAccount } from './store';
+import { claim, credentials, getIntegration, markConnected, markError, markSynced, patchAccount } from './store';
 
 /*
  * WhatsApp Business Platform, Cloud API. Messages arrive only by webhook, so the inbox starts at the moment the
@@ -211,6 +211,7 @@ export async function handleWhatsappEvent(ws: Workspace, payload: Json): Promise
   for (const entry of arr(payload.entry)) for (const change of arr(entry.changes)) {
     const v = obj(change.value), meta = obj(v.metadata), pid = str(meta.phone_number_id);
     if (own && pid && pid !== own) continue; // another number on the same app
+    if (own && pid) await claim(ws, 'whatsapp', { id: own, name: str(meta.display_phone_number) ?? '' }); // refused events are stored and run again
     if (str(change.field) === 'account_update') {
       if ((str(obj(v.waba_info).waba_id) ?? str(entry.id)) === cred.businessAccountId) await accountChanged(ws, v);
       continue;
@@ -286,6 +287,7 @@ export async function testWhatsapp(ws: Workspace, subscribe = false) {
     const data = await graph(ws, (c) => `${encodeURIComponent(c.phoneNumberId)}?fields=display_phone_number,verified_name,quality_rating,is_on_biz_app,platform_type,webhook_configuration`);
     const row = await getIntegration(ws, 'whatsapp'), prev = row.account, cred = credentials(row), platform = str(data.platform_type);
     if (platform && platform !== 'CLOUD_API') throw new ApiError('WhatsApp', 400, 'This number is not connected to the WhatsApp Cloud API. If it was, open the WhatsApp Business app on the phone and check Settings > Account > Business Platform.');
+    await claim(ws, 'whatsapp', { id: cred.phoneNumberId, name: str(data.display_phone_number) ?? '' });
     let webhooks = prev.webhooks ?? 'unknown';
     if (subscribe && cred.businessAccountId && !cred.deliveryKey) {
       const subscribed = async () => arr((await graph(ws, (c) => `${waba(c)}/subscribed_apps`)).data).length > 0;
@@ -324,6 +326,8 @@ async function target(ws: Workspace, conversationId: string): Promise<Target> {
 async function send(ws: Workspace, t: Target, message: Json, body: string, by: string) {
   let id = `demo-out-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   if (ws === 'live') {
+    const own = credentials(await getIntegration(ws, 'whatsapp')).phoneNumberId;
+    if (own) await claim(ws, 'whatsapp', { id: own, name: '' });
     const to = t.customer_phone ? { to: t.customer_phone } : { recipient: t.user_id ?? t.id };
     const r = await graph<{ messages?: { id: string }[] }>(ws, (c) => `${encodeURIComponent(c.phoneNumberId)}/messages`, { method: 'POST', body: { messaging_product: 'whatsapp', recipient_type: 'individual', ...to, ...message } });
     id = r.messages?.[0]?.id ?? id;

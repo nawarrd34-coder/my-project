@@ -5,7 +5,7 @@ import { tick } from '../agents/tick';
 import { ask } from '../agents/assistant';
 import { one, q } from '../db/client';
 import { SALLA_STATUSES, stageFor, syncSalla, testSalla, updateOrderStatus } from '../integrations/salla';
-import { disconnect, saveCredentials, setDeliveryKey } from '../integrations/store';
+import { disconnect, saveCredentials, setDeliveryKey, settlePrevious } from '../integrations/store';
 import { syncTiktok } from '../integrations/tiktok';
 import { retryEvent } from '../integrations/webhooks';
 import { importPhoneApp, listTemplates, sendReply, sendTemplate, testWhatsapp } from '../integrations/whatsapp';
@@ -154,6 +154,15 @@ export const ACTIONS = {
   'whatsapp.partner': action('settings.manage', z.object({ on: z.boolean() }), async (s, i) => { liveOnly(s); const key = await setDeliveryKey('live', i.on); await audit('live', s.name, i.on ? 'whatsapp.partner.address' : 'whatsapp.partner.off', 'whatsapp'); return { key }; }),
   'whatsapp.import': action('settings.manage', z.object({}), async (s) => { liveOnly(s); await importPhoneApp('live'); await audit('live', s.name, 'whatsapp.import', 'whatsapp'); return { message: 'Asked. Keep the WhatsApp Business app open on the phone while the chats arrive.' }; }),
   'integration.disconnect': action('settings.manage', z.object({ provider }), async (s, i) => { liveOnly(s); await disconnect('live', i.provider); await audit('live', s.name, 'integration.disconnect', i.provider); }),
+  'integration.previous': action('settings.manage', z.object({ provider, keep: z.boolean() }), async (s, i) => {
+    liveOnly(s);
+    const r = await settlePrevious('live', i.provider, i.keep);
+    if (!r) throw new HttpError(409, 'There is nothing to decide: only one account is connected.');
+    await audit('live', s.name, i.keep ? 'integration.previous_kept' : 'integration.previous_erased', i.provider, r);
+    // A failure is recorded and shown on the card; the decision itself is done.
+    await (i.provider === 'salla' ? testSalla('live') : i.provider === 'whatsapp' ? testWhatsapp('live', true) : syncTiktok('live')).catch(() => {});
+    return { message: i.keep ? 'Kept. Both accounts are now counted together.' : 'Erased. The new account is read within a few minutes.' };
+  }),
   'settings.save': action('settings.manage', OperationsSettings.partial(), async (s, i) => {
     const next = OperationsSettings.parse({ ...(await getSettings(s.workspace)), ...i });
     await putSetting(s.workspace, 'operations', next);

@@ -38,7 +38,7 @@ Keep a copy of `HQ_ENCRYPTION_KEY` outside the host, for example in a password m
 
 ## Connect Salla
 
-1. Create an app at [salla.partners](https://salla.partners). Start with a demo store there to test without real customers.
+1. Create an app at [salla.partners](https://salla.partners). Start with a demo store there to test without real customers. To move to the real store, press **Disconnect** first, then connect it: see [From a test account to the real one](#from-a-test-account-to-the-real-one).
 2. Scopes: Orders (read and write), Products (read), offline access.
 3. Callback URL: `https://YOUR-DOMAIN/api/hq/oauth/salla/callback`
 4. Webhook URL: `https://YOUR-DOMAIN/api/webhooks/salla`, security strategy **Signature**.
@@ -48,6 +48,15 @@ Keep a copy of `HQ_ENCRYPTION_KEY` outside the host, for example in a password m
 The first runs read the last 180 days, newest first (30 to 1095 days, Settings > Rules). After that, webhooks bring changes as they happen, and each run re-reads the last 3 days and older open orders in case a webhook was missed. A late or partial webhook is never trusted: the order is read again from Salla.
 
 Check Settings > Rules > How Salla statuses are read. In particular, `completed` (تم التنفيذ) counts as **Ready**, not as delivered. Change it there if your store uses it for orders the customer has received. Salla doesn't say since when an order has had its status, so for orders that were already in progress the delay clock starts at the first sync.
+
+## From a test account to the real one
+
+The headquarters remembers whose records it holds. When a different Salla store, WhatsApp number or TikTok account is connected, it reads and sends nothing until the owner chooses under Settings > Integrations:
+
+- **Erase the old records**: for a test store, test number or sandbox account. Its records and the tasks made from them are deleted here. Nothing changes on the platform. Reports that were already written stay in the archive.
+- **Keep both together**: when it is the same business, for example a number that Meta gave a new ID.
+
+WhatsApp messages that arrive before the choice is made are stored and processed after it. If the same store is connected again, nothing is asked. If another store installs the same Salla app while yours is connected, it is ignored and noted in the audit log.
 
 ## Connect WhatsApp
 

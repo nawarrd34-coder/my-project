@@ -1,7 +1,9 @@
 import { randomBytes } from 'node:crypto';
-import { one, q } from '../db/client';
+import { one, q, tx } from '../db/client';
+import { ApiError } from './http';
 import { open, seal } from '../core/crypto';
 import { publish } from '../core/events';
+import { putSetting } from '../core/settings';
 import type { Provider, Workspace } from '../types';
 
 export interface IntegrationRow {
@@ -102,8 +104,51 @@ export const markEvent = (ws: Workspace, p: Provider) => q('update hq.integratio
 export const saveCursor = (ws: Workspace, p: Provider, cursor: Record<string, unknown>) =>
   q('update hq.integrations set cursor = $3::text::jsonb where workspace = $1 and provider = $2', [ws, p, JSON.stringify(cursor)]);
 
+/* ---------- whose records these are ---------- */
+interface Account { id: string; name: string }
+/** The account whose records are stored, and a different one that is connected but has to wait for the owner's decision. */
+type Holder = Account & { waiting?: Account };
+const holderKey = (p: Provider) => `holder:${p}`;
+const NAMES: Record<Provider, string> = { salla: 'Salla store', whatsapp: 'WhatsApp number', tiktok: 'TikTok account' };
+export const holder = async (ws: Workspace, p: Provider) => (await one<{ value: Holder }>('select value from hq.settings where workspace = $1 and key = $2', [ws, holderKey(p)]))?.value ?? null;
+const conflict = (p: Provider, h: Holder) => new ApiError(NAMES[p], 409, `This is a different ${NAMES[p]}. The headquarters still holds the records of ${h.name || 'the previous one'}. Choose in Settings > Integrations whether to erase them or keep both together. Nothing is read or sent until then.`);
+
+/** Called before anything of an account is stored. A test account's records must never end up in the figures of the real one. */
+export async function claim(ws: Workspace, p: Provider, a: Account) {
+  const h = await holder(ws, p);
+  if (h && h.id !== a.id) {
+    if (h.waiting?.id !== a.id) { await putSetting(ws, holderKey(p), { id: h.id, name: h.name, waiting: a }); await publish(ws, 'integrations'); }
+    throw conflict(p, h);
+  }
+  if (!h || h.waiting || (a.name && a.name !== h.name)) await putSetting(ws, holderKey(p), { id: a.id, name: a.name || h?.name || '' });
+}
+export async function assertClaimed(ws: Workspace, p: Provider) {
+  const h = await holder(ws, p);
+  if (h?.waiting) throw conflict(p, h);
+}
+
+const RECORDS: Record<Provider, string[]> = { salla: ['orders', 'products'], whatsapp: ['media', 'response_turns', 'messages', 'conversations', 'contacts'], tiktok: ['social_videos', 'social_snapshots'] };
+/** The owner's decision about the previous account's records. Messages that arrived meanwhile are then processed. */
+export async function settlePrevious(ws: Workspace, p: Provider, keep: boolean): Promise<{ from: string; to: string } | null> {
+  const h = await holder(ws, p);
+  if (!h?.waiting) return null;
+  const next = h.waiting;
+  await tx(async (d) => {
+    if (!keep) {
+      for (const t of RECORDS[p]) await d.q(`delete from hq.${t} where workspace = $1`, [ws]);
+      await d.q('delete from hq.tasks where workspace = $1 and source = $2', [ws, p]);
+    }
+    await d.q(`update hq.integrations set cursor = '{}', last_error = null, last_error_at = null where workspace = $1 and provider = $2`, [ws, p]);
+    await d.q(`update hq.settings set value = $3::text::jsonb, updated_at = now() where workspace = $1 and key = $2`, [ws, holderKey(p), JSON.stringify(next)]);
+    await d.q(`update hq.webhook_events set status = 'failed', attempts = 0, next_attempt_at = now() where workspace = $1 and provider = $2 and status in ('failed','dead')`, [ws, p]);
+  });
+  await publish(ws, 'integrations', 'orders', 'products', 'whatsapp', 'social', 'employees');
+  return { from: h.name, to: next.name };
+}
+
 export async function disconnect(ws: Workspace, p: Provider) {
   await q(`update hq.integrations set tokens_enc = null, token_expires_at = null, connected_at = null, scopes = '', account = '{}', cursor = '{}', last_error = null,
     status = case when credentials_enc is null then 'not_configured' else 'configured' end where workspace = $1 and provider = $2`, [ws, p]);
+  await q(`update hq.settings set value = value - 'waiting' where workspace = $1 and key = $2`, [ws, holderKey(p)]);
   await publish(ws, 'integrations', 'employees');
 }

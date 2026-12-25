@@ -1,9 +1,9 @@
 import { lease, one, q, release } from '../db/client';
-import { publish } from '../core/events';
+import { audit, publish } from '../core/events';
 import { getSettings } from '../core/settings';
 import { STAGES, type OrderStage, type Workspace } from '../types';
 import { ApiError, apiFetch } from './http';
-import { credentials, disconnect, getIntegration, markConnected, markError, markSynced, readTokens, saveCursor, saveTokens } from './store';
+import { assertClaimed, claim, credentials, disconnect, getIntegration, markConnected, markError, markSynced, readTokens, saveCursor, saveTokens } from './store';
 
 /*
  * Salla Merchant API. Docs: https://docs.salla.dev/421118m0 (authorization), /421119m0 (webhooks),
@@ -175,7 +175,7 @@ async function accessToken(ws: Workspace, force = false): Promise<string> {
 
 async function call<T>(ws: Workspace, path: string, init: RequestInit = {}): Promise<T> {
   const run = async (tok: string) =>
-    apiFetch<T>('Salla', `${API()}${path}`, { ...init, headers: { authorization: `Bearer ${tok}`, accept: 'application/json', ...(init.body ? { 'content-type': 'application/json' } : {}) } });
+    apiFetch<T>('Salla', path.startsWith('/') ? `${API()}${path}` : path, { ...init, headers: { authorization: `Bearer ${tok}`, accept: 'application/json', ...(init.body ? { 'content-type': 'application/json' } : {}) } });
   let r;
   try { r = await run(await accessToken(ws)); }
   catch (e) { if (e instanceof ApiError && e.status === 401 && readTokens(await getIntegration(ws, 'salla'))?.refresh) r = await run(await accessToken(ws, true)); else throw e; }
@@ -186,13 +186,20 @@ async function call<T>(ws: Workspace, path: string, init: RequestInit = {}): Pro
 }
 
 export async function testSalla(ws: Workspace) {
+  let named = true;
   const r = await call<{ data?: Json }>(ws, '/store/info').catch(async (e) => {
-    // store/info may not be covered by the granted scopes; orders always are.
-    if (e instanceof ApiError && e.status === 403) { await call(ws, '/orders?page=1&per_page=1'); return { data: {} }; }
-    throw e;
+    // Store details may not be covered by the granted scopes. The sign-in service names the store for every token.
+    if (!(e instanceof ApiError && e.status === 403)) throw e;
+    named = false;
+    const u = await call<{ data?: Json }>(ws, `${ACCOUNTS()}/oauth2/user/info`);
+    return { data: obj(obj(u.data).merchant) };
   });
-  const d = obj(r.data), prev = (await getIntegration(ws, 'salla')).account;
-  await markConnected(ws, 'salla', { ...prev, ...(d.id ? { merchant: String(d.id) } : {}), ...(d.name ? { name: String(d.name) } : {}), ...(d.domain ? { domain: String(d.domain) } : {}) });
+  const d = obj(r.data);
+  if (!d.id) throw new ApiError('Salla', 0, 'Salla did not say which store this is.');
+  await claim(ws, 'salla', { id: String(d.id), name: str(d.name) ?? '' });
+  if (!named) await call(ws, '/orders?page=1&per_page=1'); // that answer says nothing about what we may read
+  const prev = (await getIntegration(ws, 'salla')).account;
+  await markConnected(ws, 'salla', { ...prev, merchant: String(d.id), ...(d.name ? { name: String(d.name) } : {}), ...(d.domain ? { domain: String(d.domain) } : {}) });
 }
 
 /* ---------- synchronisation ---------- */
@@ -225,6 +232,7 @@ export async function syncSalla(ws: Workspace, budgetMs = 40_000): Promise<{ ord
     }
   };
   try {
+    if ((await getIntegration(ws, 'salla')).account.merchant) await assertClaimed(ws, 'salla'); else await testSalla(ws);
     const tomorrow = ymd(Date.now() + DAY), recent = ymd(Date.now() - 3 * DAY), first = ymd(Date.now() - set.historyDays * DAY);
     await window(recent, tomorrow, true);
     if (!cur.from || cur.from > first) { cur.from = first; cur.upTo ??= recent; cur.backfillDone = false; } // first run, or more history was asked for
@@ -297,18 +305,22 @@ export async function updateOrderStatus(ws: Workspace, id: string, slug: string)
 
 /* ---------- webhooks ---------- */
 export async function handleSallaEvent(ws: Workspace, p: Json): Promise<void> {
-  const event = str(p.event) ?? '', data = obj(p.data), merchant = str(p.merchant);
+  const event = str(p.event) ?? '', data = obj(p.data), merchant = str(p.merchant), row = await getIntegration(ws, 'salla'), known = row.account.merchant;
+  if (known && merchant && known !== merchant) { // another store that installed the same app
+    if (event === 'app.store.authorize') await audit(ws, 'Salla', 'integration.other_store', merchant);
+    return;
+  }
   if (event === 'app.store.authorize') {
     // "Easy mode": Salla delivers the tokens here instead of through the browser redirect.
     const access = str(data.access_token);
     if (!access) throw new Error('app.store.authorize arrived without a token');
     await saveTokens(ws, 'salla', { access, refresh: str(data.refresh_token) ?? undefined, expiresAt: expiry(data.expires) }, str(data.scope) ?? undefined);
-    await markConnected(ws, 'salla', merchant ? { merchant } : undefined);
+    // The access is saved and works once: an error here must not make this event run again later with outdated access.
+    await testSalla(ws).catch((e) => markError(ws, 'salla', e instanceof Error ? e.message : 'The connection failed.'));
     return;
   }
-  const known = (await getIntegration(ws, 'salla')).account.merchant;
-  if (known && merchant && known !== merchant) return; // another store that installed the same app
   if (event === 'app.uninstalled') { await disconnect(ws, 'salla'); return; }
+  if (ws === 'live' && !(known && row.tokens_enc)) return; // not connected: the first synchronisation reads everything
   if (event.startsWith('order.')) {
     const nested = obj(data.order), id = str(nested.id) ?? str(data.id), at = sallaDate(p.created_at);
     if (event === 'order.deleted') { if (id) await q('delete from hq.orders where workspace = $1 and id = $2', [ws, id]); await publish(ws, 'orders'); return; }

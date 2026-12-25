@@ -59,7 +59,7 @@ Group chats do not appear in the headquarters. Messages sent from the headquarte
 3. Test the headquarters with Meta's free test number. This does not involve your number.
 4. In the headquarters open *Settings > Integrations > WhatsApp*, choose **Also in the phone app**, and copy the secret address.
 5. Choose a quiet hour. Go through the partner's sign-up window with the phone in hand. If it shows an error, stop: nothing has changed.
-6. Enter the Phone number ID, WhatsApp Business Account ID, access token and verify token in the headquarters. Press **Connect and test**.
+6. Enter the Phone number ID, WhatsApp Business Account ID, access token and verify token in the headquarters. Press **Connect and test**. If the test number was used before, choose **Erase the old records**, so its chats never count.
 7. Send one message to the number from another phone. It must appear both on the phone and in the inbox.
 8. Press **Bring over chats** within 24 hours. Keep the phone app open until it finishes.
 

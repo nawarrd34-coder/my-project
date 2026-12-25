@@ -3,7 +3,7 @@ import { publish } from '../core/events';
 import { dayKey } from '../core/time';
 import type { Workspace } from '../types';
 import { ApiError, apiFetch } from './http';
-import { credentials, getIntegration, markConnected, markError, markSynced, readTokens, saveTokens } from './store';
+import { claim, credentials, getIntegration, markConnected, markError, markSynced, readTokens, saveTokens } from './store';
 
 /* TikTok Login Kit + Display API v2. Access tokens last 24h, refresh tokens 365 days and may rotate. */
 const API = () => process.env.TIKTOK_API_BASE ?? 'https://open.tiktokapis.com';
@@ -76,6 +76,7 @@ export async function syncTiktok(ws: Workspace): Promise<{ videos: number }> {
     if (has('user.info.basic') || has('user.info.stats')) {
       const fields = [...(has('user.info.basic') ? ['open_id', 'display_name', 'avatar_url'] : []), ...(has('user.info.stats') ? ['follower_count', 'likes_count', 'video_count'] : [])];
       const { user } = await call<{ user: Record<string, unknown> }>(ws, `/v2/user/info/?fields=${fields.join(',')}`);
+      if (user.open_id) await claim(ws, 'tiktok', { id: String(user.open_id), name: String(user.display_name ?? '') });
       if (has('user.info.stats')) { followers = Number(user.follower_count); likes = Number(user.likes_count); count = Number(user.video_count); }
       await markConnected(ws, 'tiktok', { name: String(user.display_name ?? '') });
     }

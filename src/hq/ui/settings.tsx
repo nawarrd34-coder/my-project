@@ -34,7 +34,8 @@ function Integration({ i, origin }: { i: Integ; origin: string }) {
   const { act, toast } = useHq(), p = i.provider, on = i.status === 'connected' || i.status === 'error', oauth = p !== 'whatsapp', [ask, setAsk] = useState(false);
   return (
     <Card title={TITLE[p]} aside={<Tag tone={i.status === 'connected' ? 'ok' : i.status === 'error' ? 'bad' : 'warn'}>{i.status === 'connected' ? `Connected${i.account ? `: ${i.account}` : ''}` : i.status === 'error' ? 'Failing' : i.missing.length ? 'Needs details' : 'Ready to connect'}</Tag>}>
-      {i.missing.length > 0 && <p className="hq-copy">Still missing: {i.missing.join(', ')}.</p>}{i.error && <p className="hq-copy bad">{i.error} ({ago(i.errorAt)})</p>}
+      {i.missing.length > 0 && <p className="hq-copy">Still missing: {i.missing.join(', ')}.</p>}{i.error && !i.previous && <p className="hq-copy bad">{i.error} ({ago(i.errorAt)})</p>}
+      {i.previous && <Previous i={i} from={i.previous.from || 'the previous account'} to={i.previous.to || 'the new account'} />}
       {on && <p className="hq-copy dim">Last sync {ago(i.lastSync)}, last webhook {ago(i.lastEvent)}.{i.tokenExpires && ` Access renews by itself before ${date(i.tokenExpires)}.`}</p>}
       {i.missingScopes.length > 0 && <p className="hq-copy bad">Permissions not granted: {i.missingScopes.map((s) => `${s.scope} (${s.gives.toLowerCase()})`).join(', ')}.</p>}
       <Form label="Save details" kind="soft" onSave={async (v) => { const r = await act('integration.save', { provider: p, values: v }); if (r !== undefined) toast('ok', 'Saved, encrypted.'); return r; }}>
@@ -48,6 +49,21 @@ function Integration({ i, origin }: { i: Integ; origin: string }) {
         {on && (ask ? <><span className="hq-copy">Stop syncing and forget the access?</span><Btn kind="danger" run={() => act('integration.disconnect', { provider: p }).then(() => setAsk(false))}>Disconnect</Btn><Btn kind="ghost" run={() => setAsk(false)}>Keep</Btn></> : <Btn kind="ghost" run={() => setAsk(true)}>Disconnect</Btn>)}
       </div>
     </Card>
+  );
+}
+
+const HELD = { salla: 'orders, products and the tasks made from them', whatsapp: 'chats, files, contacts, response times and the tasks made from them', tiktok: 'videos, daily figures and the tasks made from them' };
+/** A different account was connected, for example the real store after a test store. Nothing is read until the owner decides. */
+function Previous({ i, from, to }: { i: Integ; from: string; to: string }) {
+  const { act, toast } = useHq(), [sure, setSure] = useState(false);
+  const decide = async (keep: boolean) => { const r = await act<{ message: string }>('integration.previous', { provider: i.provider, keep }); if (r) toast('ok', r.message); };
+  return (
+    <div className="hq-form">
+      <p className="hq-copy warn">You connected <b dir="auto">{to}</b>, but the headquarters still holds the records of <b dir="auto">{from}</b>. Nothing is read or sent until you choose. If that was a test account, erase its records so they never count in your figures.</p>
+      {sure ? <><p className="hq-copy bad">Everything read from <b dir="auto">{from}</b> is erased from the headquarters for good: {HELD[i.provider]}. Nothing changes in {TITLE[i.provider]} itself. Reports that were already written stay in the archive.</p>
+        <div className="hq-row wrap"><Btn kind="danger" run={() => decide(false)}>Erase for good</Btn><Btn kind="ghost" run={() => setSure(false)}>Go back</Btn></div></>
+        : <div className="hq-row wrap"><Btn run={() => setSure(true)}>Erase the old records</Btn><Btn kind="ghost" run={() => decide(true)}>Keep both together</Btn></div>}
+    </div>
   );
 }
 
