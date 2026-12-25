@@ -1,11 +1,12 @@
 import { lease, one, q } from '../db/client';
 import { publish } from '../core/events';
 import { ensureWorkspace } from '../core/employees';
+import { putSetting } from '../core/settings';
 import { syncSalla } from '../integrations/salla';
 import { getIntegration, readTokens } from '../integrations/store';
 import { syncTiktok } from '../integrations/tiktok';
 import { retryDue } from '../integrations/webhooks';
-import { testWhatsapp } from '../integrations/whatsapp';
+import { saveMedia, testWhatsapp } from '../integrations/whatsapp';
 import { dueReports } from '../reports/report';
 import type { Workspace } from '../types';
 import { runAllRules } from './rules';
@@ -33,6 +34,7 @@ export async function tick(ws: Workspace, force = false): Promise<string[]> {
     if (readTokens(salla) && (backfilling || ago(salla.last_sync_at) > 10) && ago(salla.last_error_at) > 3) sync('salla', () => syncSalla(ws));
     if (wa.connected_at && ago(wa.last_sync_at) > 30 && ago(wa.last_error_at) > 3) sync('whatsapp', () => testWhatsapp(ws));
     if (readTokens(tt) && ago(tt.last_sync_at) > 60 && ago(tt.last_error_at) > 10) sync('tiktok', () => syncTiktok(ws));
+    if (wa.connected_at) jobs.push(saveMedia(ws).then((n) => { if (n) did.push(`saved ${n} files`); }));
     await Promise.all(jobs);
   }
   await runAllRules(ws);
@@ -43,5 +45,9 @@ export async function tick(ws: Workspace, force = false): Promise<string[]> {
   await q(`delete from hq.realtime where at < now() - interval '1 hour'`);
   await q(`delete from hq.agent_runs where started_at < now() - interval '3 days'`);
   await q(`delete from hq.site_checks where at < now() - interval '30 days'`);
+  await q(`delete from hq.login_attempts where at < now() - interval '1 day'`);
+  await q(`delete from hq.sessions where expires_at < now()`);
+  await q(`delete from hq.webhook_events where status = 'processed' and received_at < now() - interval '60 days'`);
+  await putSetting(ws, 'heartbeat', { at: new Date().toISOString(), did });
   return did;
 }

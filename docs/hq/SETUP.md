@@ -13,18 +13,28 @@ Open `http://localhost:3000/hq`, create the owner account, then choose **Switch 
 
 Without `DATABASE_URL`, development keeps its data in `.data/hq`.
 
-## What production needs
+## Deploy, step by step
+
+1. **Database.** Create a PostgreSQL project, for example on Supabase. Use the *transaction pooler* address (port 6543) as `DATABASE_URL` for the app. Keep the direct or session address (port 5432) for backups. Tables are created on first use, in the `hq` schema.
+2. **Host.** Import this repository in Vercel and add the variables below for Production. Use a separate database for previews, never the production one.
+3. **Address.** Attach your domain and set `HQ_PUBLIC_URL` to it. Salla, Meta and TikTok all need this address, so do it before connecting them.
+4. **Owner.** Open `/hq`, enter the setup token and create the owner account. Then remove `HQ_SETUP_TOKEN`.
+5. **Platforms.** Connect Salla, WhatsApp and TikTok as described below. Use a Salla demo store first.
+6. **People.** Settings > People and roles: one account per person, with the narrowest role that works.
+7. **Watch it.** Point an uptime monitor at `/api/hq/health` (see "When something goes wrong").
 
 | What | Where to get it | Variable |
 |---|---|---|
-| PostgreSQL database | Supabase, Neon or any other provider. Tables are created on first use, in the `hq` schema. | `DATABASE_URL` |
+| PostgreSQL database | Supabase, Neon or any other provider | `DATABASE_URL` |
 | Encryption key | `openssl rand -base64 32` | `HQ_ENCRYPTION_KEY` |
-| Setup token | Any random text. Asked for once, when the owner account is created. | `HQ_SETUP_TOKEN` |
+| Setup token | Any random text. Asked for once. | `HQ_SETUP_TOKEN` |
 | Public address | Your domain, with `https://` | `HQ_PUBLIC_URL` |
 | Schedule secret | Any random text of 16 characters or more | `CRON_SECRET` |
 | Claude API key (optional) | [platform.claude.com](https://platform.claude.com) | `ANTHROPIC_API_KEY` |
 
-`vercel.json` asks Vercel to call `/api/hq/cron` every 15 minutes. On another host, have any scheduler send `GET /api/hq/cron` with the header `Authorization: Bearer <CRON_SECRET>`. The same checks also run while someone has the headquarters open.
+Keep a copy of `HQ_ENCRYPTION_KEY` outside the host, for example in a password manager. Without it the saved platform access can't be read, and each platform has to be connected again.
+
+`vercel.json` asks Vercel to call `/api/hq/cron` every 15 minutes. On another host, have any scheduler send `GET /api/hq/cron` with the header `Authorization: Bearer <CRON_SECRET>`. The same checks also run about once a minute while someone has the headquarters open.
 
 ## Connect Salla
 
@@ -32,27 +42,66 @@ Without `DATABASE_URL`, development keeps its data in `.data/hq`.
 2. Scopes: Orders (read and write), Products (read), offline access.
 3. Callback URL: `https://YOUR-DOMAIN/api/hq/oauth/salla/callback`
 4. Webhook URL: `https://YOUR-DOMAIN/api/webhooks/salla`, security strategy **Signature**.
-5. Events: `order.created`, `order.updated`, `order.status.updated`, `order.cancelled`, `order.refunded`, `product.updated`, `product.quantity.low`.
-6. In the headquarters, Settings > Integrations: enter Client ID, Client secret and Webhook secret, save, then **Connect Salla**.
+5. Events: every `order.*` event, every `product.*` event, `app.store.authorize` and `app.uninstalled`.
+6. In the headquarters, Settings > Integrations: enter Client ID, Client secret and Webhook secret, save, then **Connect Salla**. An app published on the Salla App Store can only use Easy Mode: there the store owner installs the app, and access arrives by the `app.store.authorize` event.
 
-The first sync reads the last 90 days. After that, webhooks bring changes as they happen, and each scheduled run re-reads the last 3 days and older open orders in case a webhook was missed. If your store has custom statuses, check Settings > Rules > How Salla statuses are read.
+The first runs read the last 180 days, newest first (30 to 1095 days, Settings > Rules). After that, webhooks bring changes as they happen, and each run re-reads the last 3 days and older open orders in case a webhook was missed. A late or partial webhook is never trusted: the order is read again from Salla.
+
+Check Settings > Rules > How Salla statuses are read. In particular, `completed` (تم التنفيذ) counts as **Ready**, not as delivered. Change it there if your store uses it for orders the customer has received. Salla doesn't say since when an order has had its status, so for orders that were already in progress the delay clock starts at the first sync.
 
 ## Connect WhatsApp
 
 1. In [Meta for Developers](https://developers.facebook.com), create a Business app and add WhatsApp.
-2. Create a system user in Meta Business Settings and give it a permanent token with `whatsapp_business_messaging` and `whatsapp_business_management`.
-3. Enter Phone number ID, access token, app secret and a verify token of your choice in Settings > Integrations.
-4. In the Meta app, WhatsApp > Configuration: callback `https://YOUR-DOMAIN/api/webhooks/whatsapp`, the same verify token, and subscribe to `messages`. If the WhatsApp Business phone app stays in use on that number, also subscribe to `smb_message_echoes`.
+2. Create a system user in Meta Business Settings, assign the app and the WhatsApp account to it, and give it a permanent token with `whatsapp_business_messaging` and `whatsapp_business_management`.
+3. Enter Phone number ID, WhatsApp Business Account ID, access token, app secret and a verify token of your choice in Settings > Integrations, and save.
+4. In the Meta app, WhatsApp > Configuration: callback `https://YOUR-DOMAIN/api/webhooks/whatsapp`, the same verify token, and subscribe to `messages`.
+5. Press **Connect and test**. This also subscribes the app to the account's messages.
+6. Send a message to the number. It should appear within seconds.
 
-Limits set by Meta: conversations from before the connection are not available, and 24 hours after the customer's last message only approved templates may be sent. The inbox blocks free text after that point. Sending templates is not built yet.
+**Decide about the number first.** A number that is already used on WhatsApp must be [deleted there first](https://developers.facebook.com/documentation/business-messaging/whatsapp/business-phone-numbers/phone-numbers) before it can be registered with the Cloud API, and then no longer works in the WhatsApp apps. A new number avoids this. To keep using the WhatsApp Business phone app on the same number, it has to be connected through a Meta Solution Partner or Tech Provider ("coexistence"). Then also subscribe to `smb_message_echoes` and `history`: Meta sends up to 180 days of earlier chats once, and replies typed on the phone appear in the inbox. With a normal connection Meta gives no earlier chats.
+
+More than 24 hours after a customer's last message only approved templates may be sent. The inbox then shows the template form. Templates are written and approved in WhatsApp Manager. Ones that need a picture, a code or a changing link can only be sent from there.
+
+Pictures, voice notes and documents up to 16 MB are copied into the database, because Meta deletes them after seven days. Larger files can be opened during those seven days.
 
 ## Connect TikTok
 
 1. Create an app at [developers.tiktok.com](https://developers.tiktok.com) with Login Kit.
-2. Scopes: `user.info.basic`, `user.info.stats`, `video.list`. TikTok reviews the last two.
-3. Redirect URI: `https://YOUR-DOMAIN/api/hq/oauth/tiktok/callback`
+2. For your own account, add a **Sandbox** and enter the account as a target user. This works without a review. A production app is reviewed first and needs a public website with a privacy policy and terms.
+3. Scopes: `user.info.basic`, `user.info.stats`, `video.list`.
+4. Redirect URI: `https://YOUR-DOMAIN/api/hq/oauth/tiktok/callback`
 
-TikTok only gives running totals, so the headquarters stores one snapshot a day. "Views gained" and "followers gained" appear after the second day.
+Available: followers, total likes, and views, likes, comments and shares per public video. Not available to this kind of app: the text of comments, messages, views per day, audience details and private videos. TikTok gives running totals only, so the headquarters stores one snapshot a day. "Views gained" and "followers gained" appear after the second day.
+
+## Backups
+
+Supabase makes daily backups on paid plans and none on the free plan. Also keep your own copy, away from the host:
+
+```bash
+pg_dump "$DATABASE_URL_DIRECT" --schema=hq --format=custom --no-owner --file=hq.dump
+```
+
+Restore into an empty database, then point `DATABASE_URL` at it:
+
+```bash
+pg_restore --no-owner --dbname="$NEW_DATABASE_URL" hq.dump
+```
+
+The file holds customer names, phone numbers and messages. Store it encrypted. Try a restore once before you rely on it.
+
+## When something goes wrong
+
+| What happens | What the system does | What you do |
+|---|---|---|
+| Our server is down | Salla and Meta send events again for a while. The next run also reads recent orders again. | Nothing, once it is back |
+| An event can't be processed | Six attempts, further and further apart, then it is listed in the IT office | **Try again** there |
+| A platform refuses access | One task in the IT office, and the offices show how old their data is | Connect again in Settings |
+| A WhatsApp reply isn't delivered | The customer goes back to unanswered, with Meta's reason | Answer another way |
+| Claude doesn't answer | Reports and drafts are written from the records without it | Settings > AI and branding > **Test the connection** |
+| Someone forgot a password | | The owner sets a new one in Settings > People and roles |
+| The owner is locked out | | `npm run hq:password -- owner@example.com`, with `DATABASE_URL` set |
+
+`GET /api/hq/health` answers 200 while the database works and the background checks run, otherwise 503. With `Authorization: Bearer <CRON_SECRET>` it lists what is configured and how many events are waiting.
 
 ## Roles
 
@@ -75,8 +124,9 @@ The agents read records, open and close tasks, and write reports. A change to a 
 
 ## How each number is counted
 
-- **Sales:** orders placed in the period, without cancelled and unpaid ones. **Net revenue:** sales minus returned orders.
+- **Sales:** orders placed in the period, without cancelled and unpaid ones. **Net revenue:** sales minus returned orders and partial refunds.
 - **Response time:** from the first unanswered message to the reply. Several messages in a row count once.
+- **Reports** are written after each platform has been read past the end of the period. If one can't be read for six hours, the report is written and says what is missing.
 - **Estimated net profit:** net revenue minus recorded expenses. Not shown until the cost of goods is entered for the period.
 - **Changes in %:** compared with the same part of the previous period. Left out when our records do not cover that period.
 

@@ -1,8 +1,8 @@
 import { one, q } from '../db/client';
-import { delayedOrders, delayLimit, median, type VideoRow } from '../agents/rules';
+import { delayedOrders, delayLimit, median, pendingPayments, type VideoRow } from '../agents/rules';
 import { missingScopes } from '../integrations/tiktok';
 import { CREDENTIAL_FIELDS, credentials, missingCredentials, type IntegrationRow } from '../integrations/store';
-import { aiReady } from '../reports/ai';
+import { aiReady, type AiHealth } from '../reports/ai';
 import { backlog, baseline, metrics, type Metrics } from '../reports/metrics';
 import { change } from '../reports/report';
 import type { Provider, Task, Workspace } from '../types';
@@ -74,28 +74,29 @@ const local = (col: string) => `to_char((${col} + interval '3 hours') at time zo
 async function salla(s: Session, sp: URLSearchParams) {
   const ws = s.workspace, set = await getSettings(ws), pii = can(s.role, 'orders.customers');
   const stage = sp.get('stage'), search = sp.get('q')?.trim() || null, since = dayStart(new Date(Date.now() - 29 * DAY)).toISOString();
-  const [cmp, stages, trend, top, low, orders, late] = await Promise.all([
+  const [cmp, stages, trend, top, low, orders, late, unpaid] = await Promise.all([
     compare(ws),
     q<{ stage: string; n: number }>('select stage, count(*)::int as n from hq.orders where workspace = $1 group by stage', [ws]),
     q<{ day: string; orders: number; sales: number }>(`select ${local('created_at')} as day, count(*)::int as orders, coalesce(sum(total) filter (where stage not in ('awaiting_payment','cancelled')),0)::float8 as sales from hq.orders where workspace = $1 and created_at >= $2::timestamptz group by 1`, [ws, since]),
-    q(`select i->>'name' as name, sum((i->>'quantity')::float8)::int as units, count(distinct o.id)::int as orders, coalesce(sum((i->>'total')::float8),0)::float8 as sales from hq.orders o, jsonb_array_elements(o.items) i
+    q(`select i->>'name' as name, sum((i->>'quantity')::float8)::int as units, count(distinct o.id)::int as orders, case when count(*) = count(i->>'total') then sum((i->>'total')::float8)::float8 end as sales from hq.orders o, jsonb_array_elements(o.items) i
        where o.workspace = $1 and o.created_at >= $2::timestamptz and o.stage not in ('awaiting_payment','cancelled') group by 1 order by units desc limit 8`, [ws, since]),
     q(`select id, name, sku, price::float8 as price, currency, quantity, unlimited, status, sold, url from hq.products where workspace = $1 order by unlimited, quantity nulls last limit 200`, [ws]),
-    q<Record<string, unknown>>(`select id, reference, status_slug, status_name, stage, total::float8 as total, currency, customer_name, customer_phone, city, items, shipping_status, payment_method, created_at, status_since from hq.orders
+    q<Record<string, unknown>>(`select id, reference, status_slug, status_name, stage, total::float8 as total, currency, customer_name, customer_phone, city, items, shipping_status, payment_method, refunded::float8 as refunded, created_at, status_since from hq.orders
        where workspace = $1 and ($2::text is null or stage = $2) and ($3::text is null or reference ilike '%'||$3||'%' or customer_name ilike '%'||$3||'%') order by created_at desc limit 80`, [ws, stage, pii ? search : search?.replace(/\D/g, '') || null]),
-    delayedOrders(ws, set),
+    delayedOrders(ws, set), pendingPayments(ws, set),
   ]);
+  const payIds = new Map(unpaid.map((o) => [o.id, o.hours]));
   const lateIds = new Map(late.map((o) => [o.id, o.hours]));
   return {
-    compare: cmp, stages: Object.fromEntries(stages.map((x) => [x.stage, x.n])), delayed: late.length, delayLimits: delayLimit(set), lowStock: set.lowStock,
+    compare: cmp, stages: Object.fromEntries(stages.map((x) => [x.stage, x.n])), delayed: late.length, payments: { confirm: unpaid.filter((o) => o.slug === 'waiting_for_payment_confirmation').length, unpaid: unpaid.filter((o) => o.slug !== 'waiting_for_payment_confirmation').length }, delayLimits: delayLimit(set), lowStock: set.lowStock,
     trend: daysBack(30).map((d) => ({ day: d, orders: 0, sales: 0, ...trend.find((t) => t.day === d) })), top, products: low,
-    orders: orders.map((o) => ({ ...o, ...(pii ? {} : { customer_name: null, customer_phone: null, city: null }), delayedHours: lateIds.get(o.id as string) ?? null })), canRequest: can(s.role, 'orders.write'), pii,
+    orders: orders.map((o) => ({ ...o, ...(pii ? {} : { customer_name: null, customer_phone: null, city: null }), delayedHours: lateIds.get(o.id as string) ?? null, paymentHours: payIds.get(o.id as string) ?? null })), canRequest: can(s.role, 'orders.write'), pii,
   };
 }
 
 async function whatsapp(s: Session, sp: URLSearchParams) {
-  const ws = s.workspace, set = await getSettings(ws), f = sp.get('filter') ?? 'all', since = dayStart(new Date(Date.now() - 13 * DAY)).toISOString();
-  const where = { all: 'true', unanswered: `c.waiting_since is not null and c.status <> 'closed'`, waiting: `c.waiting_since < now() - make_interval(mins => $2::int) and c.status <> 'closed'`, in_progress: `c.status = 'in_progress' and c.waiting_since is null`, closed: `c.status = 'closed'`, escalated: `c.escalated and c.status <> 'closed'` }[f] ?? 'true';
+  const ws = s.workspace, set = await getSettings(ws), f = sp.get('filter') ?? 'all', search = sp.get('q')?.trim() || null, limit = Math.min(1000, Number(sp.get('limit')) || 60), since = dayStart(new Date(Date.now() - 13 * DAY)).toISOString();
+  const where = { all: 'true', unanswered: `c.waiting_since is not null and c.status <> 'closed'`, waiting: `c.waiting_since < now() - make_interval(mins => $2::int) and c.status <> 'closed'`, in_progress: `c.status = 'in_progress' and c.waiting_since is null`, closed: `c.status = 'closed'`, escalated: `c.escalated and c.status <> 'closed'`, mine: `c.assigned_to = $5 and c.status <> 'closed'` }[f] ?? 'true';
   const [cmp, c, trend, perf, list] = await Promise.all([
     compare(ws),
     one<Record<string, number | null>>(`select count(*) filter (where status <> 'closed')::int as open, count(*) filter (where status = 'closed')::int as closed, count(*) filter (where status <> 'closed' and waiting_since is not null)::int as unanswered,
@@ -105,20 +106,22 @@ async function whatsapp(s: Session, sp: URLSearchParams) {
     q(`with t as (select answered_by, count(*)::int as handled, avg(extract(epoch from answered_at - started_at))::float8 as avg from hq.response_turns where workspace = $1 and answered_at is not null and answered_by <> 'closed' and started_at > now() - interval '30 days' group by 1),
         a as (select assigned_to, count(*)::int as assigned, count(*) filter (where waiting_since is not null)::int as waiting from hq.conversations where workspace = $1 and status <> 'closed' and assigned_to is not null group by 1)
        select coalesce(t.answered_by, a.assigned_to) as name, coalesce(t.handled,0) as handled, t.avg, coalesce(a.assigned,0) as assigned, coalesce(a.waiting,0) as waiting from t full join a on a.assigned_to = t.answered_by order by handled desc`, [ws]),
-    q(`select c.id, c.customer_name, c.customer_phone, c.status, c.escalated, c.assigned_to, c.waiting_since, c.last_in_at, c.last_out_at, c.preview from hq.conversations c where c.workspace = $1 and $2::int is not null and ${where}
-       order by c.waiting_since is null, c.waiting_since, greatest(c.last_in_at, c.last_out_at) desc limit 100`, [ws, set.replyMinutes]),
+    q(`select c.id, c.customer_name, c.customer_phone, c.username, c.status, c.escalated, c.assigned_to, c.waiting_since, c.last_in_at, c.last_out_at, c.preview from hq.conversations c where c.workspace = $1 and $2::int is not null and $5::text is not null and ${where}
+         and ($3::text is null or c.customer_name ilike '%'||$3||'%' or c.username ilike '%'||$3||'%' or c.customer_phone like '%'||nullif(regexp_replace($3, '\\D', '', 'g'), '')||'%' or exists (select 1 from hq.messages m where m.workspace = c.workspace and m.conversation_id = c.id and m.body ilike '%'||$3||'%'))
+       order by c.waiting_since is null, c.waiting_since, greatest(c.last_in_at, c.last_out_at) desc limit $4::int`, [ws, set.replyMinutes, search, limit + 1, s.name]),
   ]);
   const people = await q<{ name: string }>(`select name from hq.users where active and role in ('owner','manager','support') order by name`);
-  return { compare: cmp, now: c, trend: daysBack(14).map((d) => ({ day: d, incoming: 0, outgoing: 0, ...trend.find((t) => t.day === d) })), performance: perf, conversations: list, replyMinutes: set.replyMinutes, people: people.map((p) => p.name), canReply: can(s.role, 'whatsapp.reply') };
+  return { compare: cmp, now: c, trend: daysBack(14).map((d) => ({ day: d, incoming: 0, outgoing: 0, ...trend.find((t) => t.day === d) })), performance: perf, conversations: list.slice(0, limit), more: list.length > limit, replyMinutes: set.replyMinutes, people: people.map((p) => p.name), canReply: can(s.role, 'whatsapp.reply') };
 }
 
-export async function conversationView(s: Session, id: string) {
+export async function conversationView(s: Session, id: string, limit = 100) {
   const [c, m, orders] = await Promise.all([
     one<Record<string, unknown>>('select * from hq.conversations where workspace = $1 and id = $2', [s.workspace, id]),
-    q(`select id, direction, type, body, status, sent_by, at from (select * from hq.messages where workspace = $1 and conversation_id = $2 order by at desc limit 200) x order by at`, [s.workspace, id]),
+    q(`select x.id, x.direction, x.type, x.body, x.status, x.error, x.sent_by, x.at, x.historic, case when f.message_id is not null then json_build_object('mime', f.mime, 'filename', f.filename, 'voice', f.voice, 'state', f.state, 'size', f.size) end as media
+       from (select * from hq.messages where workspace = $1 and conversation_id = $2 order by at desc, id limit $3::int) x left join hq.media f on f.workspace = x.workspace and f.message_id = x.id order by x.at, x.id`, [s.workspace, id, limit + 1]),
     can(s.role, 'orders.read') ? q(`select o.id, o.reference, o.status_name, o.total::float8 as total, o.currency, o.created_at from hq.orders o join hq.conversations c on c.workspace = o.workspace and c.id = $2 and c.customer_phone = o.customer_phone where o.workspace = $1 order by o.created_at desc limit 5`, [s.workspace, id]) : [],
   ]);
-  return c ? { conversation: c, messages: m, orders, windowOpen: !!c.last_in_at && Date.now() - new Date(c.last_in_at as string).getTime() < DAY } : null;
+  return c ? { conversation: c, messages: m.slice(-limit), more: m.length > limit, orders, windowOpen: !!c.last_in_at && Date.now() - new Date(c.last_in_at as string).getTime() < DAY } : null;
 }
 
 async function social(s: Session) {
@@ -189,29 +192,31 @@ async function intelligence(s: Session) {
 
 async function it(s: Session) {
   const ws = s.workspace, set = await getSettings(ws);
-  const [rows, hooks, failing, checks, runs, audit] = await Promise.all([
+  const [rows, hooks, failing, checks, runs, audit, beat] = await Promise.all([
     integrationRows(ws),
     q(`select provider, count(*)::int as total, count(*) filter (where status = 'processed')::int as processed, count(*) filter (where status in ('failed','dead'))::int as failed, max(received_at) as last from hq.webhook_events where workspace = $1 and received_at > now() - interval '7 days' group by provider`, [ws]),
     q(`select id, provider, type, status, attempts, error, received_at from hq.webhook_events where workspace = $1 and status in ('failed','dead') order by received_at desc limit 20`, [ws]),
     q(`select url, ok, status, ms, error, at from hq.site_checks where workspace = $1 and url = $2 order by at desc limit 60`, [ws, set.websiteUrl]),
     q(`select employee_id, kind, status, summary, started_at, finished_at from hq.agent_runs where workspace = $1 order by started_at desc limit 25`, [ws]),
     can(s.role, 'audit.read') ? q('select actor, action, target, at from hq.audit_log where workspace = $1 order by at desc limit 40', [ws]) : [],
+    one<{ at: string | null }>(`select value->>'at' as at from hq.settings where workspace = $1 and key = 'heartbeat'`, [ws]),
   ]);
-  return { integrations: rows.map((r) => viewIntegration(r, ws)), hooks, failing, checks, websiteUrl: set.websiteUrl, runs, audit };
+  return { heartbeat: beat?.at ?? null, integrations: rows.map((r) => viewIntegration(r, ws)), hooks, failing, checks, websiteUrl: set.websiteUrl, runs, audit };
 }
 
 export async function settingsView(s: Session, origin: string) {
   const ws = s.workspace;
-  const [rows, set, users, emps, audit] = await Promise.all([
+  const [rows, set, users, emps, audit, ai] = await Promise.all([
     integrationRows(ws), getSettings(ws), q('select id, email, name, role, active, created_at from hq.users order by created_at'), q('select id, name, role, user_id from hq.employees where workspace = $1', [ws]),
     q('select actor, action, target, at from hq.audit_log where workspace = $1 order by at desc limit 60', [ws]),
+    one<{ value: AiHealth }>(`select value from hq.settings where workspace = 'live' and key = 'ai'`),
   ]);
   return {
-    settings: set, users, employees: emps, audit, aiReady: aiReady(), origin,
+    settings: set, users, employees: emps, audit, aiReady: aiReady(), aiHealth: ai?.value ?? null, origin,
     integrations: rows.map((r) => {
       const c = credentials(r);
       return {
-        ...viewIntegration(r, ws), missing: ws === 'live' ? missingCredentials(r) : [], scopes: r.scopes, missingScopes: r.provider === 'tiktok' && r.connected_at && ws === 'live' ? missingScopes(r.scopes) : [], tokenExpires: r.token_expires_at,
+        ...viewIntegration(r, ws), webhooks: r.account.webhooks ?? null, historyDone: r.provider === 'salla' ? (r.cursor as { backfillDone?: boolean }).backfillDone ?? false : null, missing: ws === 'live' ? missingCredentials(r) : [], scopes: r.scopes, missingScopes: r.provider === 'tiktok' && r.connected_at && ws === 'live' ? missingScopes(r.scopes) : [], tokenExpires: r.token_expires_at,
         // Secrets are write-only: the browser learns whether one is set, never its value.
         fields: CREDENTIAL_FIELDS[r.provider].map((f) => ({ key: f.key, label: f.label, hint: f.hint, secret: f.secret, set: !!c[f.key], fromEnv: !!process.env[f.env]?.trim(), env: f.env, value: f.secret ? null : c[f.key] ?? null })),
       };

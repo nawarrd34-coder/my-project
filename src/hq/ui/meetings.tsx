@@ -55,6 +55,7 @@ function ReportBody({ r }: { r: Report }) {
     <article className="hq-report">
       <Card title={`${KIND[r.kind]} report: ${period(r)}`} aside={state.workspace === 'demo' && <Tag tone="warn">Demo data</Tag>}>
         <p className="hq-copy dim">{d.partial ? `Up to ${stamp(r.period_end)}, compared with the same part of the ${{ daily: 'day', weekly: 'week', monthly: 'month' }[r.kind]} before.` : 'Compared with the period before.'} {d.sources.map((s) => `${{ salla: 'Salla', whatsapp: 'WhatsApp', tiktok: 'TikTok' }[s.provider]}: ${s.lastSync ? `data from ${ago(s.lastSync)}` : 'not connected'}`).join('. ')}.</p>
+        {d.notes?.map((n) => <p key={n} className="hq-copy warn">{n}</p>)}
         {r.narrative && <p className="hq-narrative" dir="auto">{r.narrative}<small>Written by AI from the numbers below</small></p>}
       </Card>
       <div className="hq-report-grid">{d.sections.map((s) => <Card key={s.id} title={s.title} aside={<button type="button" className="hq-link no-print" onClick={() => go(s.room)}>Open office</button>}><dl className="hq-lines">{s.lines.map((l) => <div key={l.label}><dt>{l.label}{l.missing && <small>{l.missing}</small>}</dt><dd className={l.raw === null ? 'dim' : ''}>{l.value}<Delta v={l.change} good={l.good} /></dd></div>)}</dl></Card>)}</div>

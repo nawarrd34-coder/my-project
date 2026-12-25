@@ -1,4 +1,5 @@
 import Anthropic from '@anthropic-ai/sdk';
+import { putSetting } from '../core/settings';
 import type { ReportData } from './report';
 
 export const HQ_MODEL = process.env.HQ_AI_MODEL?.trim() || 'claude-opus-5-6';
@@ -6,21 +7,36 @@ export const aiReady = () => !!process.env.ANTHROPIC_API_KEY?.trim() && process.
 
 const GROUND = `Use only the JSON you are given. Never add a number, cause or event that is not in it. If something is null, missing or "Not connected", say it is not available. Write in plain business English, or in Arabic when the input is Arabic.`;
 
+export interface AiHealth { ok: boolean; at: string; error: string | null }
+const reason = (err: unknown) => (err instanceof Anthropic.APIError ? `${err.status ?? 'No answer'}: ${((err.error as { error?: { message?: string } } | undefined)?.error?.message ?? err.message).slice(0, 240)}` : err instanceof Error ? err.message.slice(0, 240) : 'Unexpected error');
+/** Remembers how the last call went, so Settings can show a key that stopped working instead of staying silent. */
+export async function noteAi(err: unknown = null): Promise<string | null> {
+  const error = err === null ? null : reason(err);
+  if (error) console.warn('[hq] AI skipped:', error);
+  await putSetting('live', 'ai', { ok: !error, at: new Date().toISOString(), error } satisfies AiHealth).catch(() => {});
+  return error;
+}
+
 /** One plain completion. Null when AI is off or fails: callers always have a non-AI path. */
 export async function complete(system: string, input: unknown, maxTokens = 4000): Promise<string | null> {
   if (!aiReady()) return null;
-  try {
-    const client = new Anthropic({ timeout: 45_000, maxRetries: 1 });
-    const r = await client.beta.messages.create({
-      model: HQ_MODEL, max_tokens: maxTokens, output_config: { effort: 'low' }, betas: ['server-side-fallback-2026-07-01'], fallbacks: 'default',
-      system: `${system}\n\n${GROUND}`, messages: [{ role: 'user', content: JSON.stringify(input) }],
-    });
-    if (r.stop_reason !== 'end_turn') return null;
-    return r.content.flatMap((b) => (b.type === 'text' ? [b.text] : [])).join('\n').trim() || null;
-  } catch (err) {
-    console.warn('[hq] AI skipped:', err instanceof Anthropic.APIError ? `${err.status ?? 'network'} ${err.name}` : 'unexpected error');
-    return null;
-  }
+  try { return await call(system, input, maxTokens); } catch (err) { await noteAi(err); return null; }
+}
+async function call(system: string, input: unknown, maxTokens: number): Promise<string | null> {
+  const client = new Anthropic({ timeout: 45_000, maxRetries: 1 });
+  const r = await client.beta.messages.create({
+    model: HQ_MODEL, max_tokens: maxTokens, output_config: { effort: 'low' }, betas: ['server-side-fallback-2026-07-01'], fallbacks: 'default',
+    system: `${system}\n\n${GROUND}`, messages: [{ role: 'user', content: JSON.stringify(input) }],
+  });
+  const text = r.content.flatMap((b) => (b.type === 'text' ? [b.text] : [])).join('\n').trim();
+  if (r.stop_reason !== 'end_turn' || !text) throw new Error(`The answer was not usable (stopped with ${r.stop_reason ?? 'no reason'}).`);
+  await noteAi();
+  return text;
+}
+/** One very small request, to prove the key, the model and the network. Returns the problem, or null. */
+export async function testAi(): Promise<string | null> {
+  if (!aiReady()) return 'ANTHROPIC_API_KEY is not set on the server, or HQ_AI is off.';
+  try { await call('Reply with the single word ready.', { check: true }, 1000); return null; } catch (err) { return noteAi(err); }
 }
 
 export const narrate = (d: ReportData) =>

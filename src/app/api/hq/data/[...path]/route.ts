@@ -19,7 +19,7 @@ export async function GET(req: Request, ctx: { params: Promise<{ path: string[] 
       }
       case 'conversation': {
         need('whatsapp.read');
-        const c = await conversationView(s, id);
+        const c = await conversationView(s, id, Math.min(5000, Math.max(20, Number(url.searchParams.get('limit')) || 100)));
         if (!c) throw new HttpError(404, 'This conversation no longer exists.');
         return Response.json(c);
       }

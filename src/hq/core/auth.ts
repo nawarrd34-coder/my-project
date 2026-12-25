@@ -42,6 +42,28 @@ export async function createOwner(input: { name: string; email: string; password
   return id;
 }
 
+/* Sign-in attempts are counted in the database, so the limit holds however many servers are running. */
+const WINDOW = 15;
+export const attemptKeys = (ip: string, email = '') => [{ key: sha256(`ip:${ip}`), max: 40 }, ...(email ? [{ key: sha256(`who:${ip}:${email}`), max: 8 }, { key: sha256(`email:${email}`), max: 60 }] : [])];
+export async function assertAttempts(keys: { key: string; max: number }[]) {
+  for (const k of keys) {
+    const r = await one<{ n: number }>(`select count(*)::int as n from hq.login_attempts where key = $1 and at > now() - make_interval(mins => $2::int)`, [k.key, WINDOW]);
+    if (r!.n >= k.max) throw new HttpError(429, `Too many attempts. Try again in ${WINDOW} minutes.`);
+  }
+}
+export const noteAttempt = (keys: { key: string }[]) => Promise.all(keys.map((k) => q('insert into hq.login_attempts (key) values ($1)', [k.key])));
+
+/** Changing a password signs that person out everywhere else. */
+export async function setPassword(userId: string, password: string, keepSession: string | null) {
+  await q('update hq.users set password_hash = $2 where id = $1::uuid', [userId, await hashPassword(password)]);
+  await q('delete from hq.sessions where user_id = $1::uuid and token_hash is distinct from $2', [userId, keepSession]);
+}
+export async function changePassword(s: Session, current: string, next: string) {
+  const u = await one<{ password_hash: string }>('select password_hash from hq.users where id = $1::uuid', [s.userId]);
+  if (!u || !(await verifyPassword(current, u.password_hash))) throw new HttpError(403, 'Your current password is not correct.');
+  await setPassword(s.userId, next, s.tokenHash);
+}
+
 const DUMMY = `${'00'.repeat(16)}:${'00'.repeat(64)}`;
 export async function login(email: string, password: string): Promise<string> {
   const u = await one<{ id: string; password_hash: string; active: boolean }>('select id, password_hash, active from hq.users where email = $1', [email.toLowerCase()]);

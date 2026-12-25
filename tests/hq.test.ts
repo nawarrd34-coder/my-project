@@ -12,7 +12,9 @@ if (process.env.HQ_TEST_DATABASE_URL) process.env.DATABASE_URL = process.env.HQ_
 /* ---- stand-ins for the three platforms, following their documented responses ---- */
 const fake = {
   orders: new Map<string, Record<string, unknown>>(), salla: { access: 'a1', refresh: 'r1', n: 1, refreshes: 0, reuse: 0, limitOnce: false, writes: [] as { path: string; body: string }[] },
-  sent: [] as Record<string, unknown>[], tiktokScopes: 'user.info.basic,video.list',
+  sent: [] as Record<string, unknown>[], tiktokScopes: 'user.info.basic,video.list', next: '', windows: [] as string[],
+  templates: [] as Record<string, unknown>[], subscribed: false, media: new Map<string, { bytes: Buffer; mime: string; size?: number }>(),
+  claude: { mode: 'ok' as 'ok' | 'bad key' | 'refusal', asked: [] as { system: string; messages: { content: unknown }[]; model: string }[] },
 };
 const body = async (r: IncomingMessage) => { let s = ''; for await (const c of r) s += c; return s; };
 const server = createServer(async (req, res) => {
@@ -33,10 +35,17 @@ const server = createServer(async (req, res) => {
     const path = u.pathname.slice(6);
     if (path === '/store/info') return json(200, { data: { id: 777, name: 'Test store', domain: 'test.salla.sa' } });
     if (path === '/orders') {
-      const all = [...fake.orders.values()], page = Number(u.searchParams.get('page')), per = Number(u.searchParams.get('per_page'));
-      return json(200, { data: all.slice((page - 1) * per, page * per), pagination: { currentPage: page, totalPages: Math.ceil(all.length / per) } });
+      // As documented: filtered by the day an order was placed, and a page is empty unless the pages before it were just read.
+      const from = u.searchParams.get('from_date')!, to = u.searchParams.get('to_date')!, page = Number(u.searchParams.get('page')), per = Number(u.searchParams.get('per_page'));
+      const all = [...fake.orders.values()].filter((o) => { const d = (o.date as { date: string }).date.slice(0, 10); return d >= from && d <= to; }), key = `${from} ${to}`;
+      const pages = { currentPage: page, totalPages: Math.ceil(all.length / per) }, ok = page === 1 || fake.next === `${key} ${page}`;
+      if (page === 1) fake.windows.push(key);
+      fake.next = `${key} ${page + 1}`;
+      return json(200, { data: ok ? all.slice((page - 1) * per, page * per) : [], pagination: pages });
     }
     if (path === '/products') return json(200, { data: [{ id: 5, name: 'Cap', sku: 'C', price: { amount: 80, currency: 'SAR' }, quantity: 2, status: 'sale' }], pagination: { currentPage: 1, totalPages: 1 } });
+    const pr = /^\/products\/(\d+)$/.exec(path);
+    if (pr) return pr[1] === '5' ? json(200, { data: { id: 5, name: 'Cap', sku: 'C', price: { amount: 95, currency: 'SAR' }, quantity: 40, status: 'sale' } }) : json(404, { error: { message: 'not found' } });
     const st = /^\/orders\/(\d+)\/status$/.exec(path);
     if (st && req.method === 'POST') { fake.salla.writes.push({ path, body: text }); const o = fake.orders.get(st[1])!; o.status = { slug: JSON.parse(text).slug, name: JSON.parse(text).slug }; return json(201, { data: {} }); }
     const one = /^\/orders\/(\d+)$/.exec(path);
@@ -45,11 +54,25 @@ const server = createServer(async (req, res) => {
   if (u.pathname.startsWith('/graph/')) {
     if (auth !== 'Bearer wa-token') return json(401, { error: { message: 'bad token' } });
     if (u.pathname.endsWith('/messages')) { fake.sent.push(JSON.parse(text)); return json(200, { messages: [{ id: `wamid.out${fake.sent.length}` }] }); }
+    if (u.pathname.endsWith('/message_templates')) return json(200, { data: fake.templates });
+    if (u.pathname.endsWith('/subscribed_apps')) { if (req.method === 'POST') { fake.subscribed = true; return json(200, { success: true }); } return json(200, { data: fake.subscribed ? [{ whatsapp_business_api_data: { id: '1' } }] : [] }); }
+    const file = fake.media.get(u.pathname.split('/').pop()!);
+    if (file && u.pathname.includes('/files/')) { res.writeHead(200, { 'content-type': file.mime }); return res.end(file.bytes); }
+    if (file) return json(200, { url: `http://${req.headers.host}/graph/files/${u.pathname.split('/').pop()}`, mime_type: file.mime, file_size: file.size ?? file.bytes.length });
+    if (/\/m\d+$/.test(u.pathname)) return json(400, { error: { message: 'Media not found', code: 100 } });
     return json(200, { display_phone_number: '+966 50', verified_name: 'YouthStudio', quality_rating: 'GREEN' });
   }
   if (u.pathname === '/v2/oauth/token/') return json(200, { access_token: 'tt', refresh_token: 'ttr', expires_in: 86400, scope: fake.tiktokScopes });
   if (u.pathname === '/v2/user/info/') return json(200, { data: { user: { display_name: 'youth' } }, error: { code: 'ok' } });
   if (u.pathname === '/v2/video/list/') return json(200, { data: { videos: Array.from({ length: 8 }, (_, i) => ({ id: `v${i}`, title: `Video ${i}`, create_time: Math.floor(Date.now() / 1000) - i * 86400, view_count: i === 1 ? 9000 : 1000 + i, like_count: 50, comment_count: 5, share_count: 5 })), has_more: false }, error: { code: 'ok' } });
+  if (u.pathname === '/anthropic/v1/messages') {
+    if (fake.claude.mode === 'bad key') return json(401, { type: 'error', error: { type: 'authentication_error', message: 'invalid x-api-key' } });
+    const q = JSON.parse(text); fake.claude.asked.push(q);
+    const last = q.messages[q.messages.length - 1].content, reply = { id: 'msg_1', type: 'message', role: 'assistant', model: q.model, usage: { input_tokens: 1, output_tokens: 1 }, stop_sequence: null };
+    if (fake.claude.mode === 'refusal') return json(200, { ...reply, content: [], stop_reason: 'refusal' });
+    if (q.tools && !JSON.stringify(last).includes('tool_result')) return json(200, { ...reply, content: [{ type: 'tool_use', id: 'tu_1', name: 'get_delayed_orders', input: {} }], stop_reason: 'tool_use' });
+    return json(200, { ...reply, content: [{ type: 'text', text: q.tools ? `Tool said ${JSON.stringify(last)}` : 'Written by the stand-in.' }], stop_reason: 'end_turn' });
+  }
   json(404, { error: { message: `unexpected ${u.pathname}` } });
 });
 
@@ -68,11 +91,11 @@ const act = async (name: string, input: unknown, s: object = owner) => {
 before(async () => {
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
   const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-  Object.assign(process.env, { SALLA_ACCOUNTS_BASE: base, SALLA_API_BASE: `${base}/salla`, WHATSAPP_GRAPH_BASE: `${base}/graph`, TIKTOK_API_BASE: base });
+  Object.assign(process.env, { SALLA_ACCOUNTS_BASE: base, SALLA_API_BASE: `${base}/salla`, WHATSAPP_GRAPH_BASE: `${base}/graph`, TIKTOK_API_BASE: base, ANTHROPIC_BASE_URL: `${base}/anthropic` });
   if (process.env.DATABASE_URL) { const { default: pg } = await import('postgres'); const s = pg(process.env.DATABASE_URL, { onnotice: () => {} }); await s.unsafe('drop schema if exists hq cascade'); await s.end(); }
   m = await import('./hq.modules');
   await m.employees.ensureWorkspace('live');
-  for (const [p, v] of Object.entries<Record<string, string>>({ salla: { clientId: 'c', clientSecret: 's', webhookSecret: 'hook' }, whatsapp: { phoneNumberId: '42', accessToken: 'wa-token', appSecret: 'meta', verifyToken: 'v' }, tiktok: { clientKey: 'k', clientSecret: 's' } }))
+  for (const [p, v] of Object.entries<Record<string, string>>({ salla: { clientId: 'c', clientSecret: 's', webhookSecret: 'hook' }, whatsapp: { phoneNumberId: '42', businessAccountId: '43', accessToken: 'wa-token', appSecret: 'meta', verifyToken: 'v' }, tiktok: { clientKey: 'k', clientSecret: 's' } }))
     await m.store.saveCredentials('live', p as 'salla', v);
 });
 after(async () => { server.close(); setTimeout(() => process.exit(), 200).unref(); });
@@ -156,8 +179,8 @@ test('delayed order: one task, assigned to the agent, closed when the order move
   assert.deepEqual((await m.tasks.taskEvents(t.id)).map((e) => (e as { to_status: string }).to_status), ['detected', 'assigned']);
   const stock = await m.db.q(`select title from hq.tasks where rule = 'low-stock'`);
   assert.deepEqual(stock, [{ title: 'Review stock: Cap' }]);
-  await deliver('salla', { event: 'order.status.updated', merchant: 777, data: { order: { ...order(1, 'in_progress', 1), items: undefined } } });
   fake.orders.get('1')!.status = { slug: 'in_progress', name: 'in_progress' };
+  await deliver('salla', { event: 'order.status.updated', merchant: 777, data: { order: { ...order(1, 'in_progress', 1), items: undefined } } });
   await m.rules.checkOrders('live');
   const [done] = await find();
   assert.equal(done.status, 'completed'); assert.match(done.evidence, /next stage/);
@@ -288,6 +311,219 @@ test('employee states come from facts, in a fixed order', () => {
   const f = { kind: 'agent' as const, present: true, integrationError: false, meetingRunning: false, running: false, inProgress: 0, needsApproval: 0 }, d = m.employees.deriveState;
   assert.deepEqual([d(f), d({ ...f, inProgress: 1 }), d({ ...f, needsApproval: 1 }), d({ ...f, integrationError: true, meetingRunning: true }), d({ ...f, meetingRunning: true }), d({ ...f, present: false })],
     ['available', 'working', 'needs_approval', 'blocked', 'in_meeting', 'offline']);
+});
+
+const inbox = (value: object) => ({ object: 'whatsapp_business_account', entry: [{ changes: [{ value: { metadata: { phone_number_id: '42', display_phone_number: '+966 50 111' }, ...value } }] }] });
+const at = (h: number) => String(Math.floor(ago(h).getTime() / 1000));
+const row = async <T>(sql: string, ...p: unknown[]) => (await m.db.q<T>(sql, p))[0];
+
+test('Salla history: every day window is read from its first page, and a run that stops half way starts the window again', async () => {
+  assert.ok(fake.windows.length > 20, 'recent days, then 180 days in weekly windows');
+  const cur = (await m.store.getIntegration('live', 'salla')).cursor as { from: string; backfillDone: boolean };
+  assert.equal(cur.backfillDone, true);
+  fake.orders.set('300', order(300, 'delivered', 200 * 24));
+  await m.salla.syncSalla('live');
+  assert.equal(await row(`select 1 from hq.orders where id = '300'`), undefined, 'older than the chosen history');
+  await act('settings.save', { historyDays: 210 });
+  await m.salla.syncSalla('live');
+  assert.ok(await row(`select 1 from hq.orders where id = '300'`), 'asking for more history loads it');
+  await act('settings.save', { historyDays: 180 });
+  await m.db.q(`delete from hq.orders where id = '300'`); fake.orders.delete('300');
+});
+
+test('Salla: every documented status has a stage, unpaid orders are not sales, and the store\'s own names are shown', async () => {
+  for (const s of ['payment_pending', 'waiting_for_payment_confirmation', 'payment_failed', 'in_progress', 'under_review', 'completed', 'delivering', 'delivered', 'shipped', 'canceled', 'restored', 'restoring']) assert.ok(m.salla.SALLA_STATUSES[s], s);
+  const sales = async () => (await m.metrics.metrics('live', ago(24), new Date())).orders;
+  const a = await sales();
+  await m.salla.upsertOrder('live', m.salla.parseOrder({ ...order(201, 'waiting_for_payment_confirmation', 20, 500), customer: { full_name: 'Sara A' } })!, undefined, ago(20));
+  await m.salla.upsertOrder('live', m.salla.parseOrder(order(202, 'payment_failed', 20, 700))!, undefined, ago(20));
+  const b = await sales();
+  assert.deepEqual([b.total - a.total, b.sales - a.sales], [2, 0]);
+  assert.equal((await row<{ customer_name: string }>(`select customer_name from hq.orders where id = '201'`)).customer_name, 'Sara A');
+  assert.equal(m.salla.parseOrder({ ...order(1, 'in_progress', 1), status: { slug: 'in_progress', name: 'قيد التنفيذ', customized: { id: 9, name: 'قيد التغليف' } } })!.statusName, 'قيد التغليف');
+  await m.rules.checkOrders('live');
+  const t = await m.db.q<{ title: string; priority: string }>(`select title, priority from hq.tasks where rule = 'order-payment' order by title`);
+  assert.deepEqual(t, [{ title: 'Confirm the payment of order 1201', priority: 'high' }, { title: 'Order 1202 is still unpaid', priority: 'normal' }]);
+  const v = await m.views.DEPT_VIEWS.salla.get(owner, new URLSearchParams()) as { payments: object }; assert.deepEqual(v.payments, { confirm: 1, unpaid: 1 });
+  await m.db.q(`delete from hq.orders where id in ('201','202')`); await m.rules.checkOrders('live');
+  assert.equal((await m.db.q(`select 1 from hq.tasks where rule = 'order-payment' and status <> 'completed'`)).length, 0);
+});
+
+test('Salla webhooks: a late delivery cannot undo a newer change; partial refunds and token dates are read', async () => {
+  const say = (d: Date) => d.toString();
+  fake.orders.set('210', order(210, 'shipped', 5));
+  await deliver('salla', { event: 'order.updated', merchant: 777, created_at: say(new Date()), data: order(210, 'shipped', 5) });
+  await deliver('salla', { event: 'order.created', merchant: 777, created_at: say(ago(5)), data: order(210, 'under_review', 5) });
+  assert.equal((await row<{ stage: string }>(`select stage from hq.orders where id = '210'`)).stage, 'shipped');
+  await m.salla.upsertOrder('live', m.salla.parseOrder(order(210, 'under_review', 5))!, undefined, undefined, ago(4));
+  assert.equal((await row<{ stage: string }>(`select stage from hq.orders where id = '210'`)).stage, 'shipped');
+  const before = (await m.metrics.metrics('live', ago(24), new Date())).orders;
+  fake.orders.set('210', { ...order(210, 'delivered', 5), payment_actions: { refund_action: { has_refund_amount: true, refund_amount: { amount: 30, currency: 'SAR' } } } });
+  await deliver('salla', { event: 'order.refunded', merchant: 777, created_at: say(ago(1)), data: { id: 210 } });
+  const after = (await m.metrics.metrics('live', ago(24), new Date())).orders;
+  assert.deepEqual([after.sales - before.sales, after.refunds - before.refunds], [0, 30]);
+  fake.orders.delete('210');
+  await deliver('salla', { event: 'order.deleted', merchant: 777, created_at: say(new Date()), data: { id: 210 } });
+  assert.equal(await row(`select 1 from hq.orders where id = '210'`), undefined);
+  assert.ok(Math.abs(m.salla.expiry(1209600) - Date.now() - 14 * 86_400_000) < 2000); assert.equal(m.salla.expiry(1893456000), 1893456000_000);
+});
+
+test('Salla product events carry one field: the product is read again, and removed when it is gone', async () => {
+  await deliver('salla', { event: 'product.price.updated', merchant: 777, created_at: new Date().toString(), data: { id: 5, sku: 'C', price: 95 } });
+  assert.deepEqual(await row(`select name, price::float8 as price, quantity from hq.products where id = '5' and workspace = 'live'`), { name: 'Cap', price: 95, quantity: 40 });
+  await m.db.q(`insert into hq.products (workspace, id, name) values ('live','6','Old')`);
+  await deliver('salla', { event: 'product.status.updated', merchant: 777, created_at: new Date().toString(), data: { id: 6, status: 'hidden' } });
+  assert.equal(await row(`select 1 from hq.products where id = '6' and workspace = 'live'`), undefined);
+});
+
+test('WhatsApp: a reply that was not delivered puts the customer back in the queue, with the reason', async () => {
+  await m.db.q(`update hq.messages set at = at - interval '2 hours' where conversation_id = '9665'`); await m.db.q(`update hq.conversations set last_in_at = last_in_at - interval '2 hours', last_out_at = last_out_at - interval '2 hours' where id = '9665'`);
+  await deliver('whatsapp', wa([msg('f1', 0.6, 'وين طلبي؟')]));
+  await act('whatsapp.send', { conversationId: '9665', text: 'لحظة' });
+  const out = `wamid.out${fake.sent.length}`; assert.equal((await conv()).waiting_since, null);
+  await deliver('whatsapp', wa([], { statuses: [{ id: out, status: 'failed', recipient_id: '9665', errors: [{ code: 131026, title: 'Message undeliverable', error_data: { details: 'Message Undeliverable.' } }] }] }));
+  const c = await conv(); assert.ok(Math.abs(+new Date(c.waiting_since!) - +ago(0.6)) < 3000); assert.equal(c.status, 'open');
+  assert.deepEqual(await row('select status, error from hq.messages where id = $1', out), { status: 'failed', error: 'Message Undeliverable. (code 131026)' });
+  assert.equal((await m.db.q(`select 1 from hq.response_turns where conversation_id = '9665' and answered_at is null`)).length, 1);
+  await m.rules.checkConversations('live');
+  assert.equal((await m.db.q(`select 1 from hq.tasks where rule = 'wa-unanswered' and status <> 'completed'`)).length, 1);
+  await act('whatsapp.send', { conversationId: '9665', text: 'طلبك في الطريق' });
+  assert.equal((await conv()).waiting_since, null);
+  assert.equal((await m.db.q(`select 1 from hq.response_turns where conversation_id = '9665' and answered_at is null`)).length, 0);
+});
+
+test('WhatsApp: a second complaint opens a new case only after the first was closed', async () => {
+  const cases = async () => (await m.db.q<{ status: string }>(`select status from hq.tasks where rule = 'wa-complaint' and approval->>'kind' = 'complaint' order by created_at`)).map((t) => t.status);
+  await deliver('whatsapp', wa([msg('k1', 0.05, 'المنتج مكسور')])); await deliver('whatsapp', wa([msg('k2', 0.04, 'الطلب تالف')]));
+  await m.rules.checkConversations('live'); await m.rules.checkConversations('live');
+  assert.deepEqual(await cases(), ['needs_approval']);
+  const t = await row<{ id: string }>(`select id from hq.tasks where rule = 'wa-complaint' and approval->>'kind' = 'complaint'`);
+  await act('approval.decide', { id: t.id, decision: 'rejected', note: 'Solved by phone' });
+  await m.rules.checkConversations('live'); assert.deepEqual(await cases(), ['completed'], 'the same messages do not come back');
+  await deliver('whatsapp', wa([msg('k3', -0.001, 'وصل مكسور مرة ثانية')])); await m.rules.checkConversations('live');
+  assert.deepEqual(await cases(), ['completed', 'needs_approval']);
+});
+
+test('WhatsApp: a customer known by phone, by user ID or by both is one conversation', async () => {
+  const text = (id: string, h: number, extra: object) => ({ id, timestamp: at(h), type: 'text', text: { body: id }, ...extra });
+  await deliver('whatsapp', inbox({ contacts: [{ user_id: 'SA.1', profile: { name: 'Huda', username: 'huda' } }], messages: [text('u1', 3, { from_user_id: 'SA.1' })] }));
+  await deliver('whatsapp', inbox({ contacts: [{ wa_id: '96677' }], messages: [text('u2', 2.5, { from: '96677' })] }));
+  assert.equal((await m.db.q(`select 1 from hq.conversations where id in ('SA.1','96677')`)).length, 2);
+  await deliver('whatsapp', inbox({ contacts: [{ wa_id: '96677', user_id: 'SA.1' }], messages: [text('u3', 2, { from: '96677', from_user_id: 'SA.1' })] }));
+  const all = await m.db.q<{ id: string; customer_phone: string; user_id: string; username: string; waiting_since: string }>(`select * from hq.conversations where user_id = 'SA.1' or customer_phone = '96677'`);
+  assert.equal(all.length, 1); assert.deepEqual([all[0].customer_phone, all[0].username], ['96677', 'huda']); assert.ok(Math.abs(+new Date(all[0].waiting_since) - +ago(3)) < 3000);
+  const n = async (id: string) => (await m.db.q('select 1 from hq.messages where conversation_id = $1', [id])).length; assert.equal(await n(all[0].id), 3);
+  assert.equal((await m.db.q('select 1 from hq.response_turns where conversation_id = $1', [all[0].id])).length, 1);
+  await deliver('whatsapp', inbox({ messages: [{ id: 'u4', from: '96677', from_user_id: 'SA.1', timestamp: at(1), type: 'system', system: { body: 'changed number', wa_id: '96688', user_id: 'SA.2', previous_user_id: 'SA.1', type: 'user_changed_number' } }] }));
+  await deliver('whatsapp', inbox({ messages: [text('u5', 0.9, { from_user_id: 'SA.2' })] }));
+  assert.equal(await n(all[0].id), 5);
+  await act('whatsapp.send', { conversationId: all[0].id, text: 'hi' }); assert.equal(fake.sent[fake.sent.length - 1].to, '96688');
+  await deliver('whatsapp', inbox({ contacts: [{ user_id: 'SA.9', profile: { username: 'noor' } }], messages: [text('u6', 0.5, { from_user_id: 'SA.9' })] }));
+  await act('whatsapp.send', { conversationId: 'SA.9', text: 'hi' });
+  const s = fake.sent[fake.sent.length - 1]; assert.deepEqual([s.recipient, s.to], ['SA.9', undefined]);
+});
+
+test('WhatsApp templates: only sendable ones are offered, values are required, and they reopen a closed window', async () => {
+  const tpl = (name: string, o: object) => ({ name, language: 'ar', status: 'APPROVED', category: 'UTILITY', components: [{ type: 'BODY', text: 'مرحباً {{1}}، طلبك {{2}}', example: { body_text: [['سارة', '10']] } }], ...o });
+  fake.templates = [tpl('order', {}), tpl('draft', { status: 'PENDING' }), tpl('photo', { components: [{ type: 'HEADER', format: 'IMAGE' }, { type: 'BODY', text: 'x' }] }), tpl('otp', { category: 'AUTHENTICATION' }),
+    tpl('link', { components: [{ type: 'BODY', text: 'x' }, { type: 'BUTTONS', buttons: [{ type: 'URL', text: 'Open', url: 'https://x.co/{{1}}' }] }] }),
+    tpl('named', { parameter_format: 'NAMED', components: [{ type: 'HEADER', format: 'TEXT', text: 'Order {{number}}' }, { type: 'BODY', text: 'Hi {{name}}' }] })];
+  const l = await act('whatsapp.templates', {}) as { templates: { name: string; fields: { key: string; example: string | null }[] }[]; hidden: number };
+  assert.deepEqual([l.templates.map((t) => t.name), l.hidden], [['order', 'named'], 3]); assert.deepEqual(l.templates[0].fields.map((f) => f.example), ['سارة', '10']);
+  await m.db.q(`update hq.conversations set last_in_at = now() - interval '30 hours' where id = '9665'`);
+  await assert.rejects(act('whatsapp.send', { conversationId: '9665', text: 'x' }), /24 hours/);
+  await assert.rejects(act('whatsapp.sendTemplate', { conversationId: '9665', name: 'order', language: 'ar', values: { 'body.1': 'سارة' } }), /every field/);
+  await act('whatsapp.sendTemplate', { conversationId: '9665', name: 'order', language: 'ar', values: { 'body.1': 'سارة', 'body.2': '1201' } });
+  assert.deepEqual(fake.sent[fake.sent.length - 1], { messaging_product: 'whatsapp', recipient_type: 'individual', to: '9665', type: 'template', template: { name: 'order', language: { code: 'ar' }, components: [{ type: 'body', parameters: [{ type: 'text', text: 'سارة' }, { type: 'text', text: '1201' }] }] } });
+  assert.equal((await row<{ body: string }>(`select body from hq.messages where conversation_id = '9665' and type = 'template'`)).body, 'مرحباً سارة، طلبك 1201');
+  await act('whatsapp.sendTemplate', { conversationId: '9665', name: 'named', language: 'ar', values: { 'header.number': '7', 'body.name': 'Sara' } });
+  assert.deepEqual((fake.sent[fake.sent.length - 1].template as { components: unknown }).components, [{ type: 'header', parameters: [{ type: 'text', parameter_name: 'number', text: '7' }] }, { type: 'body', parameters: [{ type: 'text', parameter_name: 'name', text: 'Sara' }] }]);
+});
+
+test('WhatsApp files are copied before Meta deletes them, within a size limit', async () => {
+  const bytes = Buffer.from([0, 255, 1, 2, 3, 10, 13]);
+  fake.media.set('m1', { bytes, mime: 'image/jpeg' }); fake.media.set('m2', { bytes, mime: 'video/mp4', size: 90e6 });
+  const f = (id: string, type: string, x: object) => ({ id, from: '9665', timestamp: at(0.01), type, [type]: x });
+  await deliver('whatsapp', wa([f('p1', 'image', { id: 'm1', mime_type: 'image/jpeg', caption: 'الصورة' }), f('p2', 'video', { id: 'm2', mime_type: 'video/mp4' }), f('p3', 'document', { id: 'm3', mime_type: 'application/pdf', filename: 'فاتورة.pdf' })]));
+  assert.equal(await m.whatsapp.saveMedia('live'), 1);
+  const saved = await row<{ bytes: Uint8Array; size: number }>(`select bytes, size from hq.media where message_id = 'p1'`); assert.deepEqual([Buffer.from(saved.bytes).equals(bytes), saved.size], [true, 7]);
+  const v = (await m.views.conversationView(owner, '9665'))!.messages as { id: string; body: string; media: { state: string; filename: string } | null }[];
+  assert.deepEqual(['p1', 'p2', 'p3'].map((id) => { const x = v.find((y) => y.id === id)!; return [x.body, x.media!.state]; }), [['الصورة', 'saved'], ['[video]', 'too_large'], ['فاتورة.pdf', 'pending']]);
+  await m.db.q(`update hq.media set created_at = now() - interval '8 days', next_attempt_at = now() where message_id = 'p3'`); await m.whatsapp.saveMedia('live');
+  assert.equal((await row<{ state: string }>(`select state from hq.media where message_id = 'p3'`)).state, 'expired');
+});
+
+test('WhatsApp history from a moved number fills the threads without waiting customers, tasks or response times', async () => {
+  const turns = async () => (await m.db.q('select 1 from hq.response_turns')).length, before = await turns();
+  await deliver('whatsapp', inbox({ history: [{ metadata: { phase: 0, chunk_order: 1, progress: 100 }, threads: [{ id: '96699', context: { wa_id: '96699', user_id: 'SA.5' }, messages: [
+    { id: 'h1', from: '96699', from_user_id: 'SA.5', timestamp: at(24 * 60), type: 'text', text: { body: 'شكوى قديمة' }, history_context: { status: 'READ' } },
+    { id: 'h2', from: '96650111', timestamp: at(24 * 59), type: 'text', text: { body: 'تم الحل' }, history_context: { status: 'READ' } }] }] }] }));
+  const c = await row<{ status: string; waiting_since: null; preview: string }>(`select status, waiting_since, preview from hq.conversations where id = '96699'`); assert.deepEqual(c, { status: 'closed', waiting_since: null, preview: 'تم الحل' });
+  assert.deepEqual(await m.db.q(`select direction, historic from hq.messages where conversation_id = '96699' order by at`), [{ direction: 'in', historic: true }, { direction: 'out', historic: true }]);
+  assert.equal(await turns(), before);
+  assert.ok((await m.metrics.coverage('live')).whatsapp! > ago(24 * 10), 'timed records still begin at the connection');
+  await deliver('whatsapp', inbox({ messages: [{ id: 'h3', from: '96699', timestamp: at(0.1), type: 'text', text: { body: 'مرحبا' } }] }));
+  assert.equal((await row<{ status: string }>(`select status from hq.conversations where id = '96699'`)).status, 'open');
+});
+
+test('WhatsApp: connecting switches message delivery on; the inbox can be searched, filtered and paged', async () => {
+  assert.equal(fake.subscribed, false); await act('integration.test', { provider: 'whatsapp' }); assert.equal(fake.subscribed, true);
+  assert.equal((await m.store.getIntegration('live', 'whatsapp')).account.webhooks, 'subscribed');
+  const list = async (p: Record<string, string>) => (await m.views.DEPT_VIEWS.whatsapp.get(owner, new URLSearchParams(p))) as unknown as { conversations: { id: string }[]; more: boolean };
+  assert.deepEqual((await list({ q: 'قديمة' })).conversations.map((c) => c.id), ['96699']); assert.deepEqual((await list({ q: '96 699' })).conversations.map((c) => c.id), ['96699']); assert.deepEqual((await list({ q: 'NOOR' })).conversations.map((c) => c.id), ['SA.9']);
+  assert.ok((await list({ filter: 'mine' })).conversations.some((c) => c.id === '9665')); assert.equal((await list({ filter: 'mine', q: 'قديمة' })).conversations.length, 0);
+  const one = await list({ limit: '1' }); assert.deepEqual([one.conversations.length, one.more], [1, true]);
+  const v = (await m.views.conversationView(owner, '9665', 3))!; assert.deepEqual([v.messages.length, v.more], [3, true]);
+});
+
+test('finished reports wait for the platforms, then say what is missing', async () => {
+  const end = m.time.dayStart(new Date(Date.now() + 86_400_000)), n = async () => (await m.db.q(`select 1 from hq.reports where kind = 'daily' and period_end = $1::timestamptz and data->>'partial' = 'false'`, [end.toISOString()])).length;
+  await m.report.dueReports('live', new Date(+end + 3600_000)); assert.equal(await n(), 0, 'nothing has been read since midnight');
+  await m.report.dueReports('live', new Date(+end + 7 * 3600_000)); assert.equal(await n(), 1);
+  const { data } = await row<{ data: { notes: string[] } }>(`select data from hq.reports where period_end = $1::timestamptz and data->>'partial' = 'false' and kind = 'daily'`, end.toISOString());
+  assert.ok(data.notes.some((x) => /^Salla was last synchronised before/.test(x)));
+  const old = await m.report.buildReport('live', 'monthly', m.time.lastComplete('monthly', new Date(Date.now() - 400 * 86_400_000)), false);
+  assert.deepEqual(old.sections[0].lines.map((l) => l.value), Array(5).fill('No data')); assert.ok(old.notes!.some((x) => /not covered/.test(x)));
+});
+
+test('AI: written by Claude when it answers, plain records when it does not, and the reason is kept', async () => {
+  process.env.ANTHROPIC_API_KEY = 'test'; const health = async () => (await m.views.settingsView(owner, 'http://x')).aiHealth!;
+  try {
+    assert.match((await act('ai.test', {}) as { message: string }).message, /answered/);
+    const id = await m.report.saveReport('live', 'daily'); assert.equal((await row<{ narrative: string }>('select narrative from hq.reports where id = $1::uuid', id)).narrative, 'Written by the stand-in.');
+    assert.ok(!JSON.stringify(fake.claude.asked).includes('Sara'), 'customer names stay out of the report prompt');
+    const a = await m.assistant.ask(owner, 'Which orders are late?'); assert.deepEqual([a.source, a.used], ['ai', ['get_delayed_orders']]); assert.match(a.text, /byStage/);
+    assert.equal((await m.assistant.ask({ ...owner, role: 'social' }, 'Which orders are late?')).text.includes('not allowed for this role'), true);
+    assert.deepEqual(await act('whatsapp.suggest', { conversationId: '9665' }), { text: 'Written by the stand-in.', source: 'ai' });
+    fake.claude.mode = 'bad key';
+    await assert.rejects(act('ai.test', {}), /401: invalid x-api-key/); assert.equal((await health()).ok, false);
+    assert.equal((await m.assistant.ask(owner, 'Which orders are late?')).source, 'data');
+    fake.claude.mode = 'refusal';
+    assert.equal((await act('whatsapp.suggest', { conversationId: '9665' }) as { source: string }).source, 'template');
+  } finally { delete process.env.ANTHROPIC_API_KEY; fake.claude.mode = 'ok'; }
+});
+
+test('passwords: changing one signs out other devices, and guessing is limited in the database', async () => {
+  const u = await row<{ id: string }>(`select id from hq.users where email = 'boss@example.com'`), me = { ...owner, userId: u.id, email: 'boss@example.com', tokenHash: 'mine' };
+  for (const t of ['mine', 'other']) await m.db.q(`insert into hq.sessions (token_hash, user_id, expires_at) values ($1, $2::uuid, now() + interval '1 day')`, [t, u.id]);
+  await assert.rejects(act('account.password', { current: 'wrong', next: 'another-long-one' }, me), /not correct/);
+  await act('account.password', { current: 'a-long-password', next: 'another-long-one' }, me);
+  assert.deepEqual(await m.db.q('select token_hash from hq.sessions where user_id = $1::uuid', [u.id]), [{ token_hash: 'mine' }]);
+  await m.auth.login('boss@example.com', 'another-long-one'); await assert.rejects(m.auth.login('boss@example.com', 'a-long-password'), /not correct/);
+  await act('user.add', { name: 'Noura', email: 'n@example.com', role: 'support', password: 'first-password' });
+  const n = await row<{ id: string }>(`select id from hq.users where email = 'n@example.com'`);
+  await act('user.password', { id: n.id, password: 'second-password' }); await m.auth.login('n@example.com', 'second-password');
+  await assert.rejects(act('user.password', { id: u.id, password: 'second-password' }, me), /under Account/);
+  const keys = m.auth.attemptKeys('1.2.3.4', 'boss@example.com');
+  for (let i = 0; i < 8; i++) { await m.auth.assertAttempts(keys); await m.auth.noteAttempt(keys); }
+  await assert.rejects(m.auth.assertAttempts(keys), /Too many attempts/); await m.auth.assertAttempts(m.auth.attemptKeys('5.6.7.8', 'boss@example.com'));
+});
+
+test('an event that was given up on can be tried again by hand', async () => {
+  const e = await row<{ id: string }>(`select id from hq.webhook_events where status = 'dead' limit 1`);
+  await assert.rejects(act('webhook.retry', { id: e.id }), /failed again/);
+  await m.db.q('update hq.webhook_events set payload = $2::text::jsonb where id = $1::uuid', [e.id, JSON.stringify({ sealed: m.crypto.seal({ event: 'order.deleted', merchant: 777, data: { id: 1 } }) })]);
+  await act('webhook.retry', { id: e.id }); assert.equal((await row<{ status: string }>('select status from hq.webhook_events where id = $1::uuid', e.id)).status, 'processed');
 });
 
 test('demo data stays in the demo workspace and simulations use the real pipeline', async () => {

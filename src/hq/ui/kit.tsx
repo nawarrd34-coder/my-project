@@ -101,7 +101,7 @@ export function BarChart({ data, format = num, title, prevLabel, height = 132 }:
     <figure className="hq-chart" aria-labelledby={id}>
       <figcaption id={id}><span>{title}</span><button type="button" onClick={() => setTable(!table)}>{table ? 'Show chart' : 'Show table'}</button></figcaption>
       {table ? <div className="hq-scroll"><table><thead><tr><th>Period</th><th>{title}</th>{prevLabel && <th>{prevLabel}</th>}</tr></thead><tbody>{data.map((d) => <tr key={d.label}><td>{d.label}</td><td>{d.value === null ? 'No data' : format(d.value)}</td>{prevLabel && <td>{d.prev === null || d.prev === undefined ? 'No data' : format(d.prev)}</td>}</tr>)}</tbody></table></div> : (
-        <div className="plot">
+        !data.some((d) => d.value || d.prev) ? <p className="hq-empty">Nothing recorded in these periods.</p> : <div className="plot">
           <div className="ticks" aria-hidden><span>{compact(top)}</span><span>{compact(top / 2)}</span><span>0</span></div>
           <svg ref={box} viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" height={H} role="img" aria-label={`${title}. ${data.length} values, highest ${format(max)}.`}
             onPointerMove={(e) => { const b = box.current!.getBoundingClientRect(); setAt(Math.min(data.length - 1, Math.max(0, Math.floor(((e.clientX - b.left) / b.width) * data.length)))); }} onPointerLeave={() => setAt(null)}>

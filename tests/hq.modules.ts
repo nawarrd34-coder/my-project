@@ -8,6 +8,7 @@ export * as demo from '../src/hq/core/demo';
 export * as employees from '../src/hq/core/employees';
 export * as metrics from '../src/hq/reports/metrics';
 export * as permissions from '../src/hq/core/permissions';
+export * as report from '../src/hq/reports/report';
 export * as rules from '../src/hq/agents/rules';
 export * as salla from '../src/hq/integrations/salla';
 export * as store from '../src/hq/integrations/store';

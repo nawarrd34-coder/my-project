@@ -13,7 +13,7 @@ export interface IntegrationRow {
 export interface Tokens { access: string; refresh?: string; expiresAt?: number }
 
 /** Where each app credential can come from: the environment, or the encrypted Settings form. */
-export const CREDENTIAL_FIELDS: Record<Provider, { key: string; env: string; label: string; secret: boolean; hint: string; optional?: boolean }[]> = {
+export const CREDENTIAL_FIELDS: Record<Provider, { key: string; env: string; label: string; secret: boolean; hint: string }[]> = {
   salla: [
     { key: 'clientId', env: 'SALLA_CLIENT_ID', label: 'Client ID', secret: false, hint: 'Salla Partners > your app > App keys' },
     { key: 'clientSecret', env: 'SALLA_CLIENT_SECRET', label: 'Client secret', secret: true, hint: 'Salla Partners > your app > App keys' },
@@ -21,6 +21,7 @@ export const CREDENTIAL_FIELDS: Record<Provider, { key: string; env: string; lab
   ],
   whatsapp: [
     { key: 'phoneNumberId', env: 'WHATSAPP_PHONE_NUMBER_ID', label: 'Phone number ID', secret: false, hint: 'Meta app > WhatsApp > API Setup' },
+    { key: 'businessAccountId', env: 'WHATSAPP_BUSINESS_ACCOUNT_ID', label: 'WhatsApp Business Account ID', secret: false, hint: 'Same page as the phone number ID. Needed for templates and to switch message delivery on' },
     { key: 'accessToken', env: 'WHATSAPP_ACCESS_TOKEN', label: 'System user access token', secret: true, hint: 'Permanent token with whatsapp_business_messaging and whatsapp_business_management' },
     { key: 'appSecret', env: 'WHATSAPP_APP_SECRET', label: 'App secret', secret: true, hint: 'Meta app > App settings > Basic. Used to verify webhook signatures' },
     { key: 'verifyToken', env: 'WHATSAPP_VERIFY_TOKEN', label: 'Webhook verify token', secret: true, hint: 'Any random text. Enter the same text in the Meta webhook form' },

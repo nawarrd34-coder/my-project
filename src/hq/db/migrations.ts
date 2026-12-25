@@ -170,4 +170,28 @@ do $$ declare t record; begin
 end $$;
 `,
   },
+  {
+    id: '002_support_centre',
+    sql: `
+-- WhatsApp may identify a customer by a business-scoped user ID instead of, or next to, a phone number.
+alter table hq.conversations add column user_id text, add column username text;
+create index on hq.conversations (workspace, user_id);
+create index on hq.conversations (workspace, customer_phone);
+-- historic: imported from before the connection. Shown in the thread, never timed or turned into a task.
+alter table hq.messages add column error text, add column historic boolean not null default false;
+create table hq.media (
+  workspace text not null, message_id text not null, media_id text not null, mime text, filename text, voice boolean not null default false,
+  state text not null default 'pending' check (state in ('pending','saved','too_large','expired')),
+  attempts int not null default 0, next_attempt_at timestamptz not null default now(), error text,
+  size int, bytes bytea, created_at timestamptz not null default now(), primary key (workspace, message_id)
+);
+create index on hq.media (state, next_attempt_at);
+-- event_at: when the store said it, so a late or repeated webhook can't undo a newer change.
+alter table hq.orders add column event_at timestamptz, add column refunded numeric(14,2) not null default 0;
+create table hq.login_attempts (key text not null, at timestamptz not null default now());
+create index on hq.login_attempts (key, at);
+alter table hq.media enable row level security;
+alter table hq.login_attempts enable row level security;
+`,
+  },
 ];

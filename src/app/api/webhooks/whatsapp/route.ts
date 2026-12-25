@@ -3,6 +3,7 @@ import { checkConversations } from '@/hq/agents/rules';
 import { safeEqual } from '@/hq/core/crypto';
 import { credentials, getIntegration } from '@/hq/integrations/store';
 import { processEvent, receive, verifyMeta, webhookSecret } from '@/hq/integrations/webhooks';
+import { saveMedia } from '@/hq/integrations/whatsapp';
 
 export const maxDuration = 60;
 
@@ -25,7 +26,7 @@ export async function POST(req: Request) {
     let body: Record<string, unknown>;
     try { body = JSON.parse(raw); } catch { return new Response('Bad JSON', { status: 400 }); }
     const id = await receive('live', 'whatsapp', raw, body);
-    if (id) after(async () => { if (await processEvent(id)) await checkConversations('live'); });
+    if (id) after(async () => { if (await processEvent(id)) { await checkConversations('live'); await saveMedia('live'); } });
     return Response.json({ received: true });
   } catch (e) {
     console.error('[hq] whatsapp webhook', e instanceof Error ? e.message : e);

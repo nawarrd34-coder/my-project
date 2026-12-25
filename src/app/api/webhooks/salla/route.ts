@@ -7,7 +7,7 @@ export const maxDuration = 60;
 export async function POST(req: Request) {
   try {
     const raw = await req.text();
-    if (raw.length > 2_000_000) return new Response('Too large', { status: 413 });
+    if (raw.length > 4_000_000) return new Response('Too large', { status: 413 });
     const v = verifySalla(raw, req.headers, await webhookSecret('salla'));
     if (!v.ok) return new Response(v.reason, { status: v.status });
     let body: Record<string, unknown>;

@@ -13,6 +13,8 @@ export interface ReportData {
   issues: { title: string; detail: string; taskId?: string; priority: string }[];
   achievements: string[];
   priorities: string[];
+  /** What is missing from the numbers, in words. Older reports don't have it. */
+  notes?: string[];
   sources: { provider: Provider; status: string; lastSync: string | null }[];
 }
 
@@ -21,10 +23,15 @@ export const sar = (n: number) => `${nf.format(n)} SAR`;
 export const duration = (s: number | null) => (s === null ? 'No data' : s < 90 ? `${Math.round(s)} sec` : s < 5400 ? `${Math.round(s / 60)} min` : s < 172800 ? `${(s / 3600).toFixed(1)} h` : `${(s / 86400).toFixed(1)} days`);
 export const change = (a: number | null, b: number | null) => (a === null || b === null || b === 0 ? null : (a - b) / Math.abs(b));
 
+const NAME: Record<Provider, string> = { salla: 'Salla', whatsapp: 'WhatsApp', tiktok: 'TikTok' };
+interface Source { provider: Provider; status: string; last_sync_at: string | null; last_event_at: string | null; cursor?: { backfillDone?: boolean } }
+/** A connected platform that has not been read since `to`. WhatsApp delivers by itself, so it is never behind. */
+const behind = (i: Source, to: Date) => i.provider !== 'whatsapp' && (i.status === 'connected' || i.status === 'error') && !!i.last_sync_at && new Date(i.last_sync_at) < to;
+
 export async function buildReport(ws: Workspace, kind: MeetingKind, p: Period, partial: boolean): Promise<ReportData> {
   const [cur, prev, bl, integ, issues, wins] = await Promise.all([
     metrics(ws, p.from, p.to), baseline(ws, p.prevFrom, p.prevTo), backlog(ws),
-    q<{ provider: Provider; status: string; last_sync_at: string | null; last_event_at: string | null }>('select provider, status, last_sync_at, last_event_at from hq.integrations where workspace = $1 order by provider', [ws]),
+    q<Source>('select provider, status, last_sync_at, last_event_at from hq.integrations where workspace = $1 order by provider', [ws]),
     q<{ id: string; title: string; description: string; priority: string }>(
       `select id, title, description, priority from hq.tasks where workspace = $1 and status <> 'completed' and (priority in ('urgent','high') or status = 'needs_approval' or due_at < now())
        order by case priority when 'urgent' then 0 when 'high' then 1 else 2 end, due_at nulls last limit 8`, [ws]),
@@ -33,6 +40,8 @@ export async function buildReport(ws: Workspace, kind: MeetingKind, p: Period, p
   const on = (x: Provider) => { const i = integ.find((r) => r.provider === x); return !!i && (i.status === 'connected' || !!i.last_sync_at || !!i.last_event_at); };
   const line = (label: string, get: (m: Metrics) => number | null, fmt: (n: number) => string, good: Line['good'], source: string, need?: Provider, missing?: string): Line => {
     if (need && !on(need)) return { label, value: 'Not connected', raw: null, prev: null, change: null, good, source, missing: `Connect ${source} to see this.` };
+    const since = need === 'salla' || need === 'whatsapp' ? cur.startsLate[need] : null;
+    if (since && new Date(since) >= p.to) return { label, value: 'No data', raw: null, prev: null, change: null, good, source, missing: `Before our ${source} records begin.` };
     const raw = get(cur), before = get(prev);
     return { label, value: raw === null ? 'No data' : fmt(raw), raw, prev: before, change: change(raw, before), good, source, ...(raw === null && missing ? { missing } : {}) };
   };
@@ -60,14 +69,17 @@ export async function buildReport(ws: Workspace, kind: MeetingKind, p: Period, p
   if (bl.unanswered) priorities.push(`Answer ${bl.unanswered} waiting WhatsApp ${bl.unanswered === 1 ? 'conversation' : 'conversations'}; the longest has waited ${duration(bl.longestWaitSeconds)}.`);
   if (bl.delayed) priorities.push(`Move ${bl.delayed} delayed ${bl.delayed === 1 ? 'order' : 'orders'} forward.`);
   if (bl.overdue) priorities.push(`Clear ${bl.overdue} overdue ${bl.overdue === 1 ? 'task' : 'tasks'}.`);
-  for (const i of integ) if (i.status === 'error') priorities.unshift(`Restore the ${i.provider === 'salla' ? 'Salla' : i.provider === 'whatsapp' ? 'WhatsApp' : 'TikTok'} connection. Its numbers are out of date until then.`);
+  for (const i of integ) if (i.status === 'error') priorities.unshift(`Restore the ${NAME[i.provider]} connection. Its numbers are out of date until then.`);
+  const day = (d: string) => new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Riyadh', day: 'numeric', month: 'long', year: 'numeric' }).format(new Date(d));
+  const notes = (['salla', 'whatsapp'] as const).flatMap((x) => { const d = cur.startsLate[x]; return on(x) && d ? [`${NAME[x]} records begin on ${day(d)}, so this period is ${new Date(d) >= p.to ? 'not covered' : 'only partly covered'}.`] : []; });
+  if (!partial) for (const i of integ) if (behind(i, p.to)) notes.push(`${NAME[i.provider]} was last synchronised before this period ended (${i.last_sync_at ? day(i.last_sync_at) : 'never'}), so later activity is missing.`);
   const achievements = [
     ...sections.flatMap((s) => s.lines.filter((l) => l.change !== null && l.good && (l.good === 'up' ? l.change! >= 0.1 : l.change! <= -0.1) && (l.raw ?? 0) + (l.prev ?? 0) >= 5).map((l) => `${l.label} ${l.change! > 0 ? 'rose' : 'fell'} ${Math.abs(Math.round(l.change! * 100))}% to ${l.value}.`)),
     ...wins.slice(0, 2).map((w) => `${w.department === 'it' ? 'IT' : w.department[0].toUpperCase() + w.department.slice(1)} completed ${w.n} ${w.n === 1 ? 'task' : 'tasks'}.`),
   ].slice(0, 5);
   return {
     kind, partial, from: p.from.toISOString(), to: p.to.toISOString(), prevFrom: p.prevFrom.toISOString(), prevTo: p.prevTo.toISOString(), sections, backlog: bl,
-    issues: issues.map((i) => ({ title: i.title, detail: i.description, taskId: i.id, priority: i.priority })), achievements, priorities,
+    issues: issues.map((i) => ({ title: i.title, detail: i.description, taskId: i.id, priority: i.priority })), achievements, priorities, notes,
     sources: integ.map((i) => ({ provider: i.provider, status: i.status, lastSync: i.provider === 'whatsapp' ? i.last_event_at ?? i.last_sync_at : i.last_sync_at })),
   };
 }
@@ -85,10 +97,18 @@ export async function saveReport(ws: Workspace, kind: MeetingKind, o: { complete
   return r!.id;
 }
 
-/** Writes yesterday's, last week's and last month's reports once each has ended. */
+const PATIENCE = 6 * 3600_000;
+/**
+ * Writes yesterday's, last week's and last month's reports once each has ended and every connected platform has
+ * been read since. If one stays unreachable the report is written after six hours and says what is missing.
+ */
 export async function dueReports(ws: Workspace, at = new Date()) {
+  const sources = await q<Source>('select provider, status, last_sync_at, last_event_at, cursor from hq.integrations where workspace = $1', [ws]);
+  const loading = sources.some((i) => i.provider === 'salla' && i.status === 'connected' && ws === 'live' && !i.cursor?.backfillDone);
   for (const kind of ['daily', 'weekly', 'monthly'] as const) {
     const p = lastComplete(kind, at);
+    if (at.getTime() - p.to.getTime() < PATIENCE && (loading || sources.some((i) => behind(i, p.to)))) continue;
+    if (loading && !(await one(`select 1 from hq.reports where workspace = $1 limit 1`, [ws]))) continue; // first day: wait for the history
     const have = await one(`select 1 from hq.reports where workspace = $1 and kind = $2 and period_start = $3::timestamptz and (data->>'partial') = 'false'`, [ws, kind, p.from.toISOString()]);
     if (!have) { await saveReport(ws, kind, { complete: true, at }); await audit(ws, 'operations', 'report.generated', kind); }
   }

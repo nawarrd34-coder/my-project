@@ -7,6 +7,10 @@ export const OperationsSettings = z.object({
   delayInProgressHours: z.number().min(1).max(720).default(48),
   delayReadyHours: z.number().min(1).max(720).default(24),
   delayShippedHours: z.number().min(1).max(2160).default(168),
+  /** Orders whose payment the customer or the store still has to complete. */
+  delayPaymentHours: z.number().min(1).max(720).default(12),
+  /** How far back the first synchronisation reads. */
+  historyDays: z.number().int().min(30).max(1095).default(180),
   lowStock: z.number().int().min(0).max(10000).default(5),
   replyMinutes: z.number().int().min(1).max(1440).default(15),
   /** Salla status slug -> HQ stage overrides, for stores that use the default statuses differently. */

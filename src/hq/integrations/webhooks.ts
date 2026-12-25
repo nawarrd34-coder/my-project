@@ -56,6 +56,11 @@ export async function processEvent(id: string): Promise<boolean> {
     return false;
   }
 }
+/** Gives an event that was given up on a fresh set of attempts, starting now. */
+export async function retryEvent(ws: Workspace, id: string): Promise<boolean> {
+  const r = await q(`update hq.webhook_events set status = 'failed', attempts = 0, next_attempt_at = now() where workspace = $1 and id = $2::uuid and status in ('dead','failed') returning id`, [ws, id]);
+  return r.length ? processEvent(id) : false;
+}
 export async function retryDue(limit = 25): Promise<number> {
   const due = await q<{ id: string }>(`select id from hq.webhook_events where status in ('received','failed','processing') and next_attempt_at < now() and received_at < now() - interval '20 seconds' order by received_at limit $1::int`, [limit]);
   let n = 0;

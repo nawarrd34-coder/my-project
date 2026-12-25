@@ -16,6 +16,8 @@ export const SALLA_SCOPES = 'offline_access orders.read_write products.read';
 
 export const SALLA_STATUSES: Record<string, { stage: OrderStage; name: string }> = {
   payment_pending: { stage: 'awaiting_payment', name: 'Awaiting payment' },
+  waiting_for_payment_confirmation: { stage: 'awaiting_payment', name: 'Payment to confirm' },
+  payment_failed: { stage: 'awaiting_payment', name: 'Payment failed' },
   request_quote: { stage: 'awaiting_payment', name: 'Quote requested' },
   under_review: { stage: 'new', name: 'Under review' },
   in_progress: { stage: 'in_progress', name: 'In progress' },
@@ -55,7 +57,7 @@ export interface OrderInput {
   id: string; reference: string; slug: string; statusName: string; total: number; currency: string; createdAt: Date;
   customerName: string | null; customerPhone: string | null; city: string | null;
   items: { id: string | null; name: string; quantity: number; total: number | null }[];
-  shippingStatus: string | null; paymentMethod: string | null;
+  shippingStatus: string | null; paymentMethod: string | null; refunded?: number;
 }
 
 export function parseOrder(raw: unknown): OrderInput | null {
@@ -64,18 +66,19 @@ export function parseOrder(raw: unknown): OrderInput | null {
   const id = str(o.id), created = sallaDate(o.date ?? o.created_at), slug = str(status.slug);
   if (!id || !created || !slug) return null;
   const total = money(o.total ?? amounts.total);
-  const first = Array.isArray(o.shipments) ? obj(o.shipments[0]) : {};
+  const first = Array.isArray(o.shipments) ? obj(o.shipments[0]) : {}, refund = obj(obj(o.payment_actions).refund_action);
   return {
-    id, reference: str(o.reference_id) ?? id, slug, statusName: str(status.name) ?? SALLA_STATUSES[slug]?.name ?? slug,
+    id, reference: str(o.reference_id) ?? id, slug, // A store can rename a status or add its own under it: show the name its team knows.
+    statusName: str(obj(status.customized).name) ?? str(status.name) ?? SALLA_STATUSES[slug]?.name ?? slug,
     total: total.amount, currency: total.currency, createdAt: created,
-    customerName: str([c.first_name, c.last_name].filter(Boolean).join(' ')) ?? str(c.name),
+    customerName: str([c.first_name, c.last_name].filter(Boolean).join(' ')) ?? str(c.full_name) ?? str(c.name),
     customerPhone: c.mobile ? `${str(c.mobile_code) ?? ''}${c.mobile}`.replace(/\D/g, '') : null,
     city: str(c.city) ?? str(obj(ship.address).city),
     items: (Array.isArray(o.items) ? o.items : []).map((i) => {
       const x = obj(i), a = obj(x.amounts);
       return { id: str(x.product_id ?? obj(x.product).id), name: str(x.name) ?? 'Item', quantity: Number(x.quantity) || 1, total: a.total ? money(a.total).amount : null };
     }),
-    shippingStatus: str(first.status) ?? str(obj(ship.shipment).status) ?? str(obj(ship.company).name) ?? str(ship.company), paymentMethod: str(o.payment_method),
+    shippingStatus: str(first.status) ?? str(obj(ship.shipment).status) ?? str(obj(ship.company).name) ?? str(ship.company), paymentMethod: str(o.payment_method), refunded: money(refund.refund_amount).amount,
   };
 }
 
@@ -96,20 +99,22 @@ export function parseProduct(raw: unknown): ProductInput | null {
 }
 
 /* ---------- storage ---------- */
-export async function upsertOrder(ws: Workspace, o: OrderInput, overrides?: Record<string, string>, statusAt?: Date) {
+export async function upsertOrder(ws: Workspace, o: OrderInput, overrides?: Record<string, string>, statusAt?: Date, eventAt = new Date()) {
   const map = overrides ?? (await getSettings(ws)).stageOverrides;
-  const since = statusAt ?? (o.slug === 'under_review' || o.slug === 'payment_pending' ? o.createdAt : new Date());
+  const since = statusAt ?? (o.slug === 'under_review' || SALLA_STATUSES[o.slug]?.stage === 'awaiting_payment' ? o.createdAt : new Date());
   await q(
-    `insert into hq.orders as t (workspace, id, reference, status_slug, status_name, stage, total, currency, customer_name, customer_phone, city, items, shipping_status, payment_method, created_at, status_since)
-     values ($1,$2,$3,$4,$5,$6,$7::numeric,$8,$9,$10,$11,$12::text::jsonb,$13,$14,$15::timestamptz,$16::timestamptz)
+    `insert into hq.orders as t (workspace, id, reference, status_slug, status_name, stage, total, currency, customer_name, customer_phone, city, items, shipping_status, payment_method, created_at, status_since, event_at, refunded)
+     values ($1,$2,$3,$4,$5,$6,$7::numeric,$8,$9,$10,$11,$12::text::jsonb,$13,$14,$15::timestamptz,$16::timestamptz,$17::timestamptz,$18::numeric)
      on conflict (workspace, id) do update set status_slug = excluded.status_slug, status_name = excluded.status_name, stage = excluded.stage,
        total = excluded.total, currency = excluded.currency,
        customer_name = coalesce(excluded.customer_name, t.customer_name), customer_phone = coalesce(excluded.customer_phone, t.customer_phone), city = coalesce(excluded.city, t.city),
-       items = case when jsonb_array_length(excluded.items) > 0 then excluded.items else t.items end,
+       -- The order list names the items but leaves out their product and price, so it never replaces a fuller copy.
+       items = case when jsonb_array_length(excluded.items) = 0 or (excluded.items->0->>'id' is null and t.items->0->>'id' is not null) then t.items else excluded.items end,
        shipping_status = coalesce(excluded.shipping_status, t.shipping_status), payment_method = coalesce(excluded.payment_method, t.payment_method),
-       status_since = case when t.status_slug <> excluded.status_slug then excluded.status_since else t.status_since end, synced_at = now()`,
+       status_since = case when t.status_slug <> excluded.status_slug then excluded.status_since else t.status_since end, event_at = excluded.event_at, refunded = greatest(excluded.refunded, t.refunded), synced_at = now()
+     where t.event_at is null or excluded.event_at >= t.event_at`,
     [ws, o.id, o.reference, o.slug, o.statusName, stageFor(o.slug, map), o.total, o.currency, o.customerName, o.customerPhone, o.city, JSON.stringify(o.items),
-      o.shippingStatus, o.paymentMethod, o.createdAt.toISOString(), since.toISOString()]);
+      o.shippingStatus, o.paymentMethod, o.createdAt.toISOString(), since.toISOString(), eventAt.toISOString(), o.refunded ?? 0]);
 }
 export async function upsertProduct(ws: Workspace, p: ProductInput) {
   await q(
@@ -124,14 +129,19 @@ export async function upsertProduct(ws: Workspace, p: ProductInput) {
 export const authorizeUrl = (clientId: string, redirect: string, state: string) =>
   `${ACCOUNTS()}/oauth2/auth?${new URLSearchParams({ client_id: clientId, response_type: 'code', redirect_uri: redirect, scope: SALLA_SCOPES, state })}`;
 
-interface TokenResponse { access_token: string; refresh_token?: string; expires_in?: number; scope?: string }
+interface TokenResponse { access_token: string; refresh_token?: string; expires_in?: number; expires?: number; scope?: string }
 const tokenRequest = (body: Record<string, string>) =>
   apiFetch<TokenResponse>('Salla', `${ACCOUNTS()}/oauth2/token`, {
     method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' }, body: new URLSearchParams(body),
   }).then((r) => r.data);
 
+/** Salla documents `expires`, in seconds from now for a token request and as a date for the app event. OAuth's own name is `expires_in`. */
+export function expiry(v: unknown): number {
+  const n = Number(v);
+  return n > 1e9 ? n * 1000 : Date.now() + (n > 0 ? n : 14 * 86_400) * 1000;
+}
 const keep = (ws: Workspace, t: TokenResponse) =>
-  saveTokens(ws, 'salla', { access: t.access_token, refresh: t.refresh_token, expiresAt: Date.now() + (t.expires_in ?? 14 * 86400) * 1000 }, t.scope);
+  saveTokens(ws, 'salla', { access: t.access_token, refresh: t.refresh_token, expiresAt: expiry(t.expires_in ?? t.expires) }, t.scope);
 
 export async function exchangeCode(ws: Workspace, code: string, redirect: string) {
   const c = credentials(await getIntegration(ws, 'salla'));
@@ -188,43 +198,62 @@ export async function testSalla(ws: Workspace) {
 /* ---------- synchronisation ---------- */
 interface Page { data?: unknown[]; pagination?: { currentPage?: number; totalPages?: number } }
 
+interface Cursor { from?: string; upTo?: string; backfillDone?: boolean; days?: number; productsAt?: number }
+const ymd = (t: number) => new Date(t + 3 * 3600_000).toISOString().slice(0, 10); // the store's own (Riyadh) calendar
+const DAY = 86_400_000;
+
 /**
- * First run walks back 90 days, a slice at a time. After that every run re-reads the last 3 days and re-checks
- * older orders that are still open, which repairs anything a missed webhook left behind.
+ * Every run reads the last 3 days and re-checks older orders that are still open, which repairs anything a
+ * missed webhook left behind. The first runs also walk back through the store's history, newest first.
+ *
+ * Salla's pages only work in order, from page 1, within 15 minutes: a later page asked for on its own comes back
+ * empty. So history is read in date windows that are finished in one go, or started again.
  */
 export async function syncSalla(ws: Workspace, budgetMs = 40_000): Promise<{ orders: number; products: number; complete: boolean }> {
   const started = Date.now();
   const left = () => budgetMs - (Date.now() - started);
-  const overrides = (await getSettings(ws)).stageOverrides;
-  const cur = (await getIntegration(ws, 'salla')).cursor as { backfillPage?: number; backfillDone?: boolean; from?: string; productsAt?: number };
-  let orders = 0, products = 0;
+  const set = await getSettings(ws);
+  const cur = (await getIntegration(ws, 'salla')).cursor as Cursor;
+  const orders = new Set<string>(); let products = 0;
+  /** False when time ran out before the last page. */
+  const window = async (from: string, to: string, finish: boolean) => {
+    for (let page = 1; ; page++) {
+      const asked = new Date(), r = await call<Page>(ws, `/orders?page=${page}&per_page=30&from_date=${from}&to_date=${to}`);
+      for (const raw of r.data ?? []) { const o = parseOrder(raw); if (o) { await upsertOrder(ws, o, set.stageOverrides, undefined, asked); orders.add(o.id); } }
+      if (!r.data?.length || page >= (r.pagination?.totalPages ?? page)) return true;
+      if (!finish && left() < 8000) return false;
+    }
+  };
   try {
-    const from = cur.backfillDone ? new Date(Date.now() - 3 * 86_400_000).toISOString().slice(0, 10) : (cur.from ??= new Date(Date.now() - 90 * 86_400_000).toISOString().slice(0, 10));
-    let page = cur.backfillDone ? 1 : cur.backfillPage ?? 1;
-    for (;;) {
-      const r = await call<Page>(ws, `/orders?page=${page}&per_page=30&from_date=${from}`);
-      for (const raw of r.data ?? []) { const o = parseOrder(raw); if (o) { await upsertOrder(ws, o, overrides); orders++; } }
-      const done = !r.data?.length || page >= (r.pagination?.totalPages ?? page);
-      if (!cur.backfillDone) { cur.backfillPage = page + 1; if (done) cur.backfillDone = true; await saveCursor(ws, 'salla', cur); }
-      if (done || left() < 8000) break;
-      page++;
+    const tomorrow = ymd(Date.now() + DAY), recent = ymd(Date.now() - 3 * DAY), first = ymd(Date.now() - set.historyDays * DAY);
+    await window(recent, tomorrow, true);
+    if (!cur.from || cur.from > first) { cur.from = first; cur.upTo ??= recent; cur.backfillDone = false; } // first run, or more history was asked for
+    while (!cur.backfillDone && left() > 8000) {
+      const hi = Date.parse(cur.upTo!), lo = Math.max(hi - (cur.days ?? 7) * DAY, Date.parse(cur.from));
+      const day = new Date(lo).toISOString().slice(0, 10);
+      if (!(await window(day, cur.upTo!, (cur.days ?? 7) === 1))) { cur.days = Math.max(1, Math.floor((cur.days ?? 7) / 2)); await saveCursor(ws, 'salla', { ...cur }); break; }
+      cur.upTo = day; cur.backfillDone = day <= cur.from; // the next window repeats this day, in case Salla leaves the last one out
+      await saveCursor(ws, 'salla', { ...cur });
     }
-    if (cur.backfillDone) {
-      const open = await q<{ id: string }>(
-        `select id from hq.orders where workspace = $1 and stage in ('awaiting_payment','new','in_progress','ready','shipped') and created_at < now() - interval '3 days' and synced_at < now() - interval '30 minutes' order by synced_at limit 25`, [ws]);
-      for (const { id } of open) { if (left() < 6000) break; await refreshOrder(ws, id); orders++; }
-    }
+    const open = await q<{ id: string }>(
+      `select id from hq.orders where workspace = $1 and stage in ('awaiting_payment','new','in_progress','ready','shipped') and created_at < now() - interval '3 days' and synced_at < now() - interval '30 minutes' order by synced_at limit 25`, [ws]);
+    for (const { id } of open) { if (left() < 6000) break; await refreshOrder(ws, id); orders.add(id); }
     if (Date.now() - (cur.productsAt ?? 0) > 30 * 60_000 && left() > 6000) {
-      for (let p = 1; p <= 40; p++) {
+      const seen: string[] = [];
+      for (let p = 1; ; p++) {
         const r = await call<Page>(ws, `/products?page=${p}&per_page=50`);
-        for (const raw of r.data ?? []) { const x = parseProduct(raw); if (x) { await upsertProduct(ws, x); products++; } }
-        if (!r.data?.length || p >= (r.pagination?.totalPages ?? p)) { cur.productsAt = Date.now(); await saveCursor(ws, 'salla', cur); break; }
-        if (left() < 4000) break;
+        for (const raw of r.data ?? []) { const x = parseProduct(raw); if (x) { await upsertProduct(ws, x); seen.push(x.id); products++; } }
+        if (!r.data?.length || p >= (r.pagination?.totalPages ?? p)) {
+          // The whole list was read, so anything else was deleted in the store.
+          await q(`delete from hq.products where workspace = $1 and synced_at < $3::timestamptz and not (id = any(string_to_array($2, ',')))`, [ws, seen.join(','), new Date(started).toISOString()]);
+          cur.productsAt = Date.now(); await saveCursor(ws, 'salla', { ...cur }); break;
+        }
+        if (left() < -40_000) break; // a very large catalogue: keep what was read and start over next time
       }
     }
     await markSynced(ws, 'salla');
     await publish(ws, 'orders', 'products');
-    return { orders, products, complete: !!cur.backfillDone };
+    return { orders: orders.size, products, complete: !!cur.backfillDone };
   } catch (e) {
     await markError(ws, 'salla', e instanceof Error ? e.message : 'Sync failed');
     throw e;
@@ -232,13 +261,23 @@ export async function syncSalla(ws: Workspace, budgetMs = 40_000): Promise<{ ord
 }
 
 export async function refreshOrder(ws: Workspace, id: string) {
+  const asked = new Date();
   try {
     const r = await call<{ data?: unknown }>(ws, `/orders/${encodeURIComponent(id)}`);
     const o = parseOrder(r.data);
-    if (o) await upsertOrder(ws, o);
+    if (o) await upsertOrder(ws, o, undefined, undefined, asked);
   } catch (e) {
     if (!(e instanceof ApiError && e.status === 404)) throw e;
-    await q('update hq.orders set synced_at = now() where workspace = $1 and id = $2', [ws, id]);
+    await q('delete from hq.orders where workspace = $1 and id = $2', [ws, id]); // deleted in the store
+  }
+}
+async function refreshProduct(ws: Workspace, id: string) {
+  try {
+    const p = parseProduct((await call<{ data?: unknown }>(ws, `/products/${encodeURIComponent(id)}`)).data);
+    if (p) await upsertProduct(ws, p);
+  } catch (e) {
+    if (!(e instanceof ApiError && e.status === 404)) throw e;
+    await q('delete from hq.products where workspace = $1 and id = $2', [ws, id]);
   }
 }
 
@@ -263,8 +302,7 @@ export async function handleSallaEvent(ws: Workspace, p: Json): Promise<void> {
     // "Easy mode": Salla delivers the tokens here instead of through the browser redirect.
     const access = str(data.access_token);
     if (!access) throw new Error('app.store.authorize arrived without a token');
-    const exp = Number(data.expires);
-    await saveTokens(ws, 'salla', { access, refresh: str(data.refresh_token) ?? undefined, expiresAt: exp > 1e9 ? exp * 1000 : Date.now() + 14 * 86_400_000 }, str(data.scope) ?? undefined);
+    await saveTokens(ws, 'salla', { access, refresh: str(data.refresh_token) ?? undefined, expiresAt: expiry(data.expires) }, str(data.scope) ?? undefined);
     await markConnected(ws, 'salla', merchant ? { merchant } : undefined);
     return;
   }
@@ -272,15 +310,18 @@ export async function handleSallaEvent(ws: Workspace, p: Json): Promise<void> {
   if (known && merchant && known !== merchant) return; // another store that installed the same app
   if (event === 'app.uninstalled') { await disconnect(ws, 'salla'); return; }
   if (event.startsWith('order.')) {
-    const nested = obj(data.order), id = str(nested.id) ?? str(data.id);
+    const nested = obj(data.order), id = str(nested.id) ?? str(data.id), at = sallaDate(p.created_at);
+    if (event === 'order.deleted') { if (id) await q('delete from hq.orders where workspace = $1 and id = $2', [ws, id]); await publish(ws, 'orders'); return; }
     const full = parseOrder(Object.keys(nested).length ? nested : data);
-    if (full) await upsertOrder(ws, full, undefined, event === 'order.created' ? full.createdAt : new Date());
-    // The event may carry a partial order: the API is the source of truth when we can reach it.
-    if (ws === 'live' && id && !(full && full.items.length)) await refreshOrder(ws, id);
-    if (event === 'order.deleted' && id) await q('delete from hq.orders where workspace = $1 and id = $2', [ws, id]);
+    // A late or repeated delivery, or one with only part of the order: ask the store how the order is now.
+    const stale = !at || Date.now() - at.getTime() > 2 * 60_000;
+    if (ws === 'live' && id && (stale || !full?.items.length)) await refreshOrder(ws, id);
+    else if (full) await upsertOrder(ws, full, undefined, event === 'order.created' ? full.createdAt : at ?? new Date(), new Date(Math.min(Date.now(), (at?.getTime() ?? Infinity) + 999))); // event times have no milliseconds, and are never later than now
     await publish(ws, 'orders');
   } else if (event.startsWith('product.')) {
-    if (event === 'product.deleted') await q('delete from hq.products where workspace = $1 and id = $2', [ws, str(data.id)]);
+    const id = str(data.id);
+    if (event === 'product.deleted') await q('delete from hq.products where workspace = $1 and id = $2', [ws, id]);
+    else if (ws === 'live' && id) await refreshProduct(ws, id); // most product events carry one changed field, not the product
     else { const x = parseProduct(data); if (x) await upsertProduct(ws, x); }
     await publish(ws, 'products');
   }

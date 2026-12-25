@@ -7,11 +7,13 @@ import { one, q } from '../db/client';
 import { SALLA_STATUSES, stageFor, syncSalla, testSalla, updateOrderStatus } from '../integrations/salla';
 import { disconnect, saveCredentials } from '../integrations/store';
 import { syncTiktok } from '../integrations/tiktok';
-import { sendReply, testWhatsapp } from '../integrations/whatsapp';
+import { retryEvent } from '../integrations/webhooks';
+import { listTemplates, sendReply, sendTemplate, testWhatsapp } from '../integrations/whatsapp';
+import { testAi } from '../reports/ai';
 import { saveReport } from '../reports/report';
 import type { Permission, Role } from '../types';
-import { HttpError, type Session } from './auth';
-import { hashPassword } from './crypto';
+import { assertAttempts, changePassword, HttpError, noteAttempt, setPassword, type Session } from './auth';
+import { hashPassword, sha256 } from './crypto';
 import { demoReady, resetDemo, seedDemo, simulate, SIMULATIONS } from './demo';
 import { audit, publish } from './events';
 import { ROLE_PERMISSIONS, visibleDepartments } from './permissions';
@@ -93,6 +95,13 @@ export const ACTIONS = {
     await audit(s.workspace, s.name, 'whatsapp.reply', i.conversationId);
     await checkConversations(s.workspace);
   }),
+  'whatsapp.templates': action('whatsapp.reply', z.object({}), (s) => listTemplates(s.workspace)),
+  'whatsapp.sendTemplate': action('whatsapp.reply', z.object({ conversationId: id, name: text(600), language: text(20), values: z.record(z.string(), z.string().max(1000)) }), async (s, i) => {
+    await sendTemplate(s.workspace, i.conversationId, i.name, i.language, i.values, s.name);
+    await q('update hq.conversations set assigned_to = coalesce(assigned_to, $3) where workspace = $1 and id = $2', [s.workspace, i.conversationId, s.name]);
+    await audit(s.workspace, s.name, 'whatsapp.template', i.conversationId, { template: i.name });
+    await checkConversations(s.workspace);
+  }),
   'whatsapp.suggest': action('whatsapp.reply', z.object({ conversationId: id }), (s, i) => suggestReply(s.workspace, i.conversationId)),
   'whatsapp.update': action('whatsapp.reply', z.object({ conversationId: id, status: z.enum(['open', 'in_progress', 'closed']).optional(), assignee: z.string().max(120).nullable().optional(), escalated: z.boolean().optional() }), async (s, i) => {
     const r = await q(`update hq.conversations set status = coalesce($3, status), assigned_to = case when $4::boolean then $5 else assigned_to end, escalated = coalesce($6::boolean, escalated),
@@ -138,7 +147,8 @@ export const ACTIONS = {
   'integration.save': action('settings.manage', z.object({ provider, values: z.record(z.string(), z.string().max(4000)) }), async (s, i) => { liveOnly(s); await saveCredentials('live', i.provider, i.values); await audit('live', s.name, 'integration.credentials', i.provider, { fields: Object.keys(i.values).filter((k) => i.values[k]) }); }),
   'integration.test': action('settings.manage', z.object({ provider }), async (s, i) => {
     liveOnly(s);
-    if (i.provider === 'salla') await testSalla('live'); else if (i.provider === 'whatsapp') await testWhatsapp('live'); else await syncTiktok('live');
+    if (i.provider === 'salla') await testSalla('live'); else if (i.provider === 'whatsapp') await testWhatsapp('live', true); else await syncTiktok('live');
+    await audit('live', s.name, 'integration.test', i.provider);
     return { message: 'The connection works.' };
   }),
   'integration.disconnect': action('settings.manage', z.object({ provider }), async (s, i) => { liveOnly(s); await disconnect('live', i.provider); await audit('live', s.name, 'integration.disconnect', i.provider); }),
@@ -154,12 +164,42 @@ export const ACTIONS = {
     const r = await q('insert into hq.users (email, name, role, password_hash) values ($1,$2,$3,$4) on conflict (email) do nothing returning id', [i.email.toLowerCase(), i.name, i.role, await hashPassword(i.password)]);
     if (!r.length) throw new HttpError(409, 'Someone already uses this email.');
     await audit('live', s.name, 'user.add', i.email, { role: i.role });
+    await publish(s.workspace, 'settings');
+  }),
+  'account.password': action(null, z.object({ current: z.string().min(1).max(200), next: z.string().min(10).max(200) }), async (s, i) => {
+    const keys = [{ key: sha256(`password:${s.userId}`), max: 8 }];
+    await assertAttempts(keys);
+    try { await changePassword(s, i.current, i.next); } catch (e) { await noteAttempt(keys); throw e; }
+    await audit('live', s.email, 'auth.password_changed');
+  }),
+  'user.password': action('settings.manage', z.object({ id: uuid, password: z.string().min(10).max(200) }), async (s, i) => {
+    if (i.id === s.userId) throw new HttpError(400, 'Change your own password under Account.');
+    const u = await one<{ email: string }>('select email from hq.users where id = $1::uuid', [i.id]);
+    if (!u) throw new HttpError(404, 'This account no longer exists.');
+    await setPassword(i.id, i.password, null);
+    await audit('live', s.name, 'user.password_reset', u.email);
+    await publish(s.workspace, 'settings');
+  }),
+  'ai.test': action('settings.manage', z.object({}), async (s) => {
+    const problem = await testAi();
+    await publish(s.workspace, 'settings');
+    if (problem) throw new HttpError(502, `Claude did not answer. ${problem}`);
+    return { message: 'Claude answered. AI summaries and drafts are working.' };
+  }),
+  'webhook.retry': action('it.read', z.object({ id: uuid }), async (s, i) => {
+    const ok = await retryEvent(s.workspace, i.id);
+    await audit(s.workspace, s.name, 'webhook.retry', i.id);
+    await publish(s.workspace, 'it');
+    if (!ok) throw new HttpError(502, 'It failed again. The reason is shown in the list.');
+    await runAllRules(s.workspace);
+    return { message: 'Processed.' };
   }),
   'user.update': action('settings.manage', z.object({ id: uuid, role: z.enum(roles).optional(), active: z.boolean().optional() }), async (s, i) => {
     if (i.id === s.userId) throw new HttpError(400, 'You can\'t change your own access.');
     await q('update hq.users set role = coalesce($2, role), active = coalesce($3::boolean, active) where id = $1::uuid', [i.id, i.role ?? null, i.active ?? null]);
     if (i.active === false) await q('delete from hq.sessions where user_id = $1::uuid', [i.id]);
     await audit('live', s.name, 'user.update', i.id, { role: i.role, active: i.active });
+    await publish(s.workspace, 'settings');
   }),
   'employee.link': action('settings.manage', z.object({ id, userId: uuid.nullable() }), async (s, i) => {
     if (rosterById[i.id]?.kind !== 'person') throw new HttpError(400, 'Agents can\'t be linked to an account.');

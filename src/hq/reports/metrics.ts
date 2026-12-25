@@ -7,7 +7,7 @@ import type { Workspace } from '../types';
  *
  *  orders          created in the period
  *  sales           total of those orders, excluding unpaid and cancelled ones
- *  refunds         total of the period's orders that were returned or are being returned
+ *  refunds         of the period's orders: the whole total when returned or being returned, otherwise the part paid back
  *  net revenue     sales minus refunds
  *  response time   length of customer turns that started in the period and were answered
  *  response rate   answered turns / all turns that started in the period
@@ -24,11 +24,13 @@ export interface Metrics {
 
 /** Salla is read back a limited number of days and WhatsApp has no history before it was connected. */
 export async function coverage(ws: Workspace): Promise<{ salla: Date | null; whatsapp: Date | null }> {
-  const r = await one<{ from: string | null; done: boolean | null; first: string | null; msg: string | null }>(
-    `select cursor->>'from' as from, (cursor->>'backfillDone')::boolean as done,
-      (select min(created_at) from hq.orders where workspace = $1) as first, (select min(at) from hq.messages where workspace = $1) as msg
+  const r = await one<{ from: string | null; first: string | null; msg: string | null }>(
+    // History is read newest first, so until it is finished our records start where it has got to.
+    `select case when (cursor->>'backfillDone')::boolean then cursor->>'from' else cursor->>'upTo' end as from,
+      (select min(created_at) from hq.orders where workspace = $1) as first,
+      least((select min(at) from hq.messages where workspace = $1 and not historic), (select connected_at from hq.integrations where workspace = $1 and provider = 'whatsapp')) as msg
      from hq.integrations where workspace = $1 and provider = 'salla'`, [ws]);
-  return { salla: r?.done && r.from ? new Date(`${r.from}T00:00:00+03:00`) : r?.first ? new Date(r.first) : null, whatsapp: r?.msg ? new Date(r.msg) : null };
+  return { salla: r?.from ? new Date(`${r.from}T00:00:00+03:00`) : r?.first ? new Date(r.first) : null, whatsapp: r?.msg ? new Date(r.msg) : null };
 }
 
 /** A period to compare with. Whatever our records only cover in part is left empty, so no change is computed from it. */
@@ -48,7 +50,7 @@ export async function metrics(ws: Workspace, from: Date, to: Date): Promise<Metr
       `select count(*)::int as total,
         count(*) filter (where stage not in ('awaiting_payment','cancelled'))::int as paid,
         coalesce(sum(total) filter (where stage not in ('awaiting_payment','cancelled')),0)::float8 as sales,
-        coalesce(sum(total) filter (where stage = 'refunded'),0)::float8 as refunds,
+        coalesce(sum(case when stage = 'refunded' then total when stage not in ('awaiting_payment','cancelled') then least(refunded, total) else 0 end),0)::float8 as refunds,
         count(*) filter (where stage = 'cancelled')::int as cancelled, count(*) filter (where stage = 'refunded')::int as refunded
        from hq.orders where workspace = $1 and created_at >= $2::timestamptz and created_at < $3::timestamptz`, p),
     one<Record<string, number>>(

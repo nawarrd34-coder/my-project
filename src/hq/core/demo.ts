@@ -53,9 +53,9 @@ export async function seedDemo() {
     for (let turn = 1 + Math.floor(rr() * 4); turn > 0; turn--) {
       const last = turn === 1, t0 = last && c < 9 ? now - [6, 22, 48, 95, 190, 420, 1500, 11, 34][c] * 60_000 : last && c < 34 ? now - (0.4 + (c - 9) * 1.5 + rr()) * 3_600_000 : now - (turn * 5 + rr() * 5) * DAY * (c % 3 === 0 ? 0.35 : 1);
       const body = last && c === 3 ? 'المنتج وصل مكسور وأبغى حل' : last && c === 5 ? 'أبغى استرجاع المبلغ لو سمحتوا' : ASK[Math.floor(rr() * ASK.length)];
-      await recordInbound(WS, { id: `demo-m${c}-${n++}`, customer: id, phone: id, name: NAMES[c % NAMES.length], type: 'text', body, at: new Date(t0) });
-      if (rr() < 0.3) await recordInbound(WS, { id: `demo-m${c}-${n++}`, customer: id, phone: id, name: NAMES[c % NAMES.length], type: 'text', body: '؟', at: new Date(t0 + 60_000) });
-      if (!(last && c < 9)) await recordOutbound(WS, { id: `demo-m${c}-${n++}`, customer: id, type: 'text', body: REPLY[Math.floor(rr() * REPLY.length)], at: new Date(t0 + (2 + rr() ** 3 * (last ? 20 : 160)) * 60_000), by: ['Noura (demo)', 'Fahad (demo)'][c % 2] });
+      await recordInbound(WS, { id: `demo-m${c}-${n++}`, from: { phone: id, name: NAMES[c % NAMES.length] }, type: 'text', body, at: new Date(t0) });
+      if (rr() < 0.3) await recordInbound(WS, { id: `demo-m${c}-${n++}`, from: { phone: id, name: NAMES[c % NAMES.length] }, type: 'text', body: '؟', at: new Date(t0 + 60_000) });
+      if (!(last && c < 9)) await recordOutbound(WS, { id: `demo-m${c}-${n++}`, to: { phone: id }, type: 'text', body: REPLY[Math.floor(rr() * REPLY.length)], at: new Date(t0 + (2 + rr() ** 3 * (last ? 20 : 160)) * 60_000), by: ['Noura (demo)', 'Fahad (demo)'][c % 2] });
     }
     if (c > 18) await q(`update hq.conversations set status = 'closed', closed_at = now() where workspace = 'demo' and id = $1`, [id]);
     await q(`update hq.conversations set assigned_to = $2 where workspace = 'demo' and id = $1`, [id, ['Noura (demo)', 'Fahad (demo)'][c % 2]]);

@@ -35,6 +35,14 @@ export async function delayedOrders(ws: Workspace, s: OperationsSettings, at = n
      order by status_since`, [ws, s.delayNewHours, s.delayInProgressHours, s.delayReadyHours, s.delayShippedHours, at.toISOString()]);
 }
 
+/** Money that needs someone: a transfer the store must confirm, or a customer who started to pay and stopped (for a week, then it is an abandoned order). */
+export async function pendingPayments(ws: Workspace, s: OperationsSettings): Promise<(DelayedOrder & { slug: string })[]> {
+  return q(
+    `select id, reference, stage, status_slug as slug, total::float8 as total, currency, (extract(epoch from now() - status_since) / 3600)::float8 as hours from hq.orders
+     where workspace = $1 and stage = 'awaiting_payment' and status_since < now() - make_interval(hours => $2::int) and (status_slug = 'waiting_for_payment_confirmation' or created_at > now() - interval '7 days')
+     order by status_slug = 'waiting_for_payment_confirmation' desc, status_since limit 200`, [ws, Math.ceil(s.delayPaymentHours)]);
+}
+
 export async function checkOrders(ws: Workspace) {
   if (!(await connected(ws, 'salla'))) return;
   await run(ws, 'salla', 'Order check', async () => {
@@ -53,15 +61,25 @@ export async function checkOrders(ws: Workspace) {
       if (t) opened++;
     }
     const closed = await clearRule(ws, 'order-delay', late.map((o) => `order-delay:${o.id}:${o.stage}`), 'The order moved to its next stage in Salla.', 'salla');
+    const unpaid = await pendingPayments(ws, s), pay = (o: { id: string; slug: string }) => `order-payment:${o.id}:${o.slug}`;
+    for (const o of unpaid) {
+      const confirm = o.slug === 'waiting_for_payment_confirmation';
+      if (await createTask(ws, {
+        title: confirm ? `Confirm the payment of order ${o.reference}` : `Order ${o.reference} is still unpaid`,
+        description: `${confirm ? 'The customer reports a payment that the store has not confirmed' : o.slug === 'payment_failed' ? 'The payment attempt failed' : 'The customer has not paid'}. ${hours(o.hours)} in this status. Value: ${o.total.toFixed(2)} ${o.currency}.`,
+        department: 'ecommerce', priority: confirm ? 'high' : 'normal', source: 'salla', rule: 'order-payment', dedupeKey: pay(o), entity: { type: 'order', id: o.id }, dueAt: new Date(Date.now() + (confirm ? 4 : 24) * 3600_000), actor: 'salla',
+      })) opened++;
+    }
+    const paid = await clearRule(ws, 'order-payment', unpaid.map(pay), 'The order is no longer waiting for a payment.', 'salla');
     const low = await q<{ id: string; name: string; quantity: number }>(
       `select id, name, quantity from hq.products where workspace = $1 and not unlimited and quantity is not null and quantity <= $2::int and coalesce(status,'sale') not in ('hidden','deleted') order by quantity limit 200`, [ws, s.lowStock]);
     const key = (p: { id: string; quantity: number }) => `low-stock:${p.id}:${p.quantity <= 0 ? 'out' : 'low'}`;
     for (const p of low) if (await createTask(ws, {
-      title: p.quantity <= 0 ? `${p.name} is out of stock` : `Review stock: ${p.name}`, description: `${plural(Math.max(0, p.quantity), 'unit')} left. The low-stock limit is ${s.lowStock}.`,
+      title: p.quantity <= 0 ? `Out of stock: ${p.name}` : `Review stock: ${p.name}`, description: `${plural(Math.max(0, p.quantity), 'unit')} left. The low-stock limit is ${s.lowStock}.`,
       department: 'ecommerce', priority: p.quantity <= 0 ? 'high' : 'normal', source: 'salla', rule: 'low-stock', dedupeKey: key(p), entity: { type: 'product', id: p.id }, dueAt: new Date(Date.now() + 48 * 3600_000), actor: 'salla',
     })) opened++;
     const restocked = await clearRule(ws, 'low-stock', low.map(key), 'Stock is above the limit again.', 'salla');
-    return `${plural(late.length, 'delayed order')}, ${plural(low.length, 'low-stock product')}. Opened ${opened}, closed ${closed + restocked}.`;
+    return `${plural(late.length, 'delayed order')}, ${plural(unpaid.length, 'payment')} to follow up, ${plural(low.length, 'low-stock product')}. Opened ${opened}, closed ${closed + paid + restocked}.`;
   });
 }
 
@@ -91,16 +109,18 @@ export async function checkConversations(ws: Workspace) {
     const closed = await clearRule(ws, 'wa-unanswered', waiting.map(key), 'The customer was answered.', 'support');
 
     // Complaints and refund requests, from messages that arrived since the last few checks.
-    const recent = await q<{ id: string; conversation_id: string; body: string; name: string | null }>(
-      `select m.id, m.conversation_id, m.body, c.customer_name as name from hq.messages m join hq.conversations c on c.workspace = m.workspace and c.id = m.conversation_id
-       where m.workspace = $1 and m.direction = 'in' and m.at > now() - interval '2 days' and c.status <> 'closed'`, [ws]);
+    // One open case per customer and kind. A message written after that case was opened, and closed, starts a new one.
+    const recent = await q<{ id: string; conversation_id: string; body: string; name: string | null; at: string }>(
+      `select m.id, m.conversation_id, m.body, m.at, c.customer_name as name from hq.messages m join hq.conversations c on c.workspace = m.workspace and c.id = m.conversation_id
+       where m.workspace = $1 and m.direction = 'in' and m.at > now() - interval '2 days' and c.status <> 'closed' and not m.historic order by m.at`, [ws]);
     for (const m of recent) {
       const kind = classify(m.body);
       if (!kind) continue;
+      if (await one(`select 1 from hq.tasks where workspace = $1 and rule = 'wa-complaint' and entity_id = $2 and approval->>'kind' = $3 and (status <> 'completed' or created_at >= $4::timestamptz)`, [ws, m.conversation_id, kind, new Date(m.at).toISOString()])) continue;
       const t = await createTask(ws, {
         title: kind === 'refund_request' ? `Refund request from ${m.name ?? 'a customer'}` : `Complaint from ${m.name ?? 'a customer'}`,
         description: `The customer wrote: "${m.body.slice(0, 280)}"`, department: 'support', priority: 'high', source: 'whatsapp', rule: 'wa-complaint',
-        dedupeKey: `wa-complaint:${m.conversation_id}:${kind}`, entity: { type: 'conversation', id: m.conversation_id }, dueAt: new Date(Date.now() + 4 * 3600_000), actor: 'support',
+        dedupeKey: `wa-complaint:${m.id}`, entity: { type: 'conversation', id: m.conversation_id }, dueAt: new Date(Date.now() + 4 * 3600_000), actor: 'support',
         approval: { kind, requestedBy: 'support', question: kind === 'refund_request' ? 'Should we accept this refund request? The refund itself is made in Salla.' : 'How should we handle this complaint?' },
       });
       if (t) { opened++; await q('update hq.conversations set escalated = true where workspace = $1 and id = $2', [ws, m.conversation_id]); }
