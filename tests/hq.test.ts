@@ -819,3 +819,22 @@ test('TikTok: the account is known even when the profile permission was not gran
   await settle('tiktok', false); assert.equal(await count('social_videos', `synced_at < '2021-01-01'`), 0);
   assert.equal((await integ('tiktok')).status, 'connected');
 });
+
+test('Salla: access that is not identified yet cannot be replaced by another store', async () => {
+  const theirs = (merchant: number) => ({ event: 'app.store.authorize', merchant, data: { access_token: 'theirs', refresh_token: 'theirs', expires: 1209600 } });
+  await act('integration.disconnect', { provider: 'salla' }); await m.db.q(`delete from hq.settings where key = 'holder:salla'`); // a first connection
+  const good = { access: 'mine', refresh: 'mine', expiresAt: Date.now() + 10 * 86_400_000 };
+  await m.store.saveTokens('live', 'salla', good, undefined, {});
+  // Salla does not answer: who we are connected to is unknown, so the event waits instead of winning.
+  const base = process.env.SALLA_API_BASE; process.env.SALLA_API_BASE = 'http://127.0.0.1:1';
+  assert.equal(await deliver('salla', theirs(41337)), false);
+  assert.equal(m.store.readTokens(await integ('salla'))!.access, 'mine');
+  // It answers again: our store is identified, and the other one is refused.
+  process.env.SALLA_API_BASE = base; fake.salla.access = 'mine'; fake.salla.refresh = 'mine'; fake.salla.store = { id: 999, name: 'Third store' };
+  await deliver('salla', theirs(41338));
+  assert.deepEqual([m.store.readTokens(await integ('salla'))!.access, (await integ('salla')).account.merchant], ['mine', '999']);
+  // Access that Salla itself no longer accepts does not lock the owner out of connecting again.
+  await m.store.saveTokens('live', 'salla', { access: 'revoked', refresh: 'used up', expiresAt: good.expiresAt }, undefined, {}); fake.salla.access = 'theirs';
+  await deliver('salla', { ...theirs(999), again: true });
+  assert.deepEqual([m.store.readTokens(await integ('salla'))!.access, (await integ('salla')).account.merchant], ['theirs', '999']);
+});

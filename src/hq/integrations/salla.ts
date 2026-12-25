@@ -324,7 +324,14 @@ export async function updateOrderStatus(ws: Workspace, id: string, slug: string)
 
 /* ---------- webhooks ---------- */
 export async function handleSallaEvent(ws: Workspace, p: Json): Promise<void> {
-  const event = str(p.event) ?? '', data = obj(p.data), merchant = str(p.merchant), row = await getIntegration(ws, 'salla'), known = row.account.merchant;
+  const event = str(p.event) ?? '', data = obj(p.data), merchant = str(p.merchant);
+  let row = await getIntegration(ws, 'salla');
+  if (event === 'app.store.authorize' && row.tokens_enc && !row.account.merchant) {
+    // We hold access but could not yet ask whose it is. Find out before anyone may replace it; if Salla does not answer, this event is tried again later.
+    await testSalla(ws).catch((e) => { if (!(e instanceof ApiError && [400, 401, 409].includes(e.status))) throw e; }); // 400 and 401: that access is dead. 409: identified, and waiting for the owner.
+    row = await getIntegration(ws, 'salla');
+  }
+  const known = row.account.merchant;
   const mine = known ?? (ws === 'live' ? (await holder(ws, 'salla'))?.waiting?.id : undefined);
   if (mine && merchant && mine !== merchant) { // another store that installed the same app
     if (event === 'app.store.authorize') await audit(ws, 'Salla', 'integration.other_store', merchant);
