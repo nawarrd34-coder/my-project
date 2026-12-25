@@ -1,4 +1,4 @@
-import * as cheerio from 'cheerio';
+import { load } from '@/lib/html';
 import type { OnPageData } from '@/types/audit';
 
 const CTA_WORDS =
@@ -18,7 +18,7 @@ const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…`
  * flagged (likelyClientRendered) and heuristic checks are skipped for them.
  */
 export function analyzeHtml(html: string, pageUrl: string): OnPageData {
-  const $ = cheerio.load(html);
+  const $ = load(html);
   const isHttps = pageUrl.startsWith('https://');
 
   const title = clean($('head > title').first().text() || $('title').first().text());

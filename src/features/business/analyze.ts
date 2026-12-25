@@ -14,7 +14,7 @@ import type {
 } from '@/types/business';
 import { findBanners, toBannerImage } from './banners';
 import { collectLinks, listedProducts, parseProductPage, parseShopifyProducts } from './catalog';
-import { canonicalKey, load, normalizeText, sameSite, type Doc } from './html';
+import { canonicalKey, load, tryLoad, normalizeText, sameSite, type Doc } from './html';
 import { detectIdentity } from './identity';
 import { readImageMeta } from './imageMeta';
 import { analyzeJourney, NO_RESULTS, searchInterface } from './journey';
@@ -180,7 +180,8 @@ async function httpSearchTest(ctx: Ctx, url: string, q: string, kind: SearchTest
   }
   const res = await fetchText(ctx, url, { respectRobots: false });
   if (!res || res.status >= 400) return { query: q, kind, status: 'failed', resultCount: null, relevantCount: null, noResultMessage: null, url, via: 'http' };
-  const $ = load(res.body);
+  const $ = tryLoad(res.body);
+  if (!$) return { query: q, kind, status: 'failed', resultCount: null, relevantCount: null, noResultMessage: null, url, via: 'http' };
   $('header, footer, nav').remove();
   const links = collectLinks($, res.url, platform).products;
   const nq = normalizeText(q);
@@ -274,10 +275,9 @@ export async function analyzeBusiness(args: {
       pages.push({ url: target, kind, status: null, ok: false });
       return null;
     }
-    const ok = res.status >= 200 && res.status < 300 && !!res.body;
-    pages.push({ url: res.url, kind, status: res.status, ok });
-    if (!ok) return null;
-    const $ = load(res.body);
+    const $ = res.status >= 200 && res.status < 300 && res.body ? tryLoad(res.body) : null;
+    pages.push({ url: res.url, kind, status: res.status, ok: !!$ });
+    if (!$) return null;
     docs.push($);
     // Pages can confirm the platform (e.g. product templates).
     return { $, url: res.url };

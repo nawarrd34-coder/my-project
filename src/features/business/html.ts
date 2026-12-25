@@ -1,8 +1,8 @@
-import * as cheerio from 'cheerio';
+import type * as cheerio from 'cheerio';
 
 export type Doc = cheerio.CheerioAPI;
 
-export const load = (html: string): Doc => cheerio.load(html);
+export { load, tryLoad } from '@/lib/html';
 
 export const clean = (s: string | null | undefined): string | null => {
   const t = (s ?? '').replace(/\s+/g, ' ').trim();
