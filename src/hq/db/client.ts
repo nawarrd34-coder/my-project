@@ -57,19 +57,26 @@ const entry = (company: string) => [company, workspaceOf(company, 'live'), works
 
 async function openPostgres(url: string): Promise<Engine> {
   const { default: postgres } = await import('postgres');
-  // prepare:false keeps Supabase's transaction pooler (port 6543) working.
-  const sql = postgres(url, { ...encryption(url), prepare: false, max: 5, idle_timeout: 20, onnotice: () => {} });
+  // Supabase's transaction pooler (port 6543) has no prepared statements. It also gives a connection to somebody else as soon as it has seen
+  // one answer, so a query sent early can hang or come back with other people's rows: one query at a time on each connection.
+  const sql = postgres(url, { ...encryption(url), prepare: false, max_pipeline: 1, max: 5, idle_timeout: 20, onnotice: () => {} });
   type Runner = Pick<typeof sql, 'unsafe'>;
   const wrap = (r: Runner): Db => ({
     q: async <T,>(text: string, params: unknown[] = []) => [...(await r.unsafe(text, params as never[]))] as T[],
     tx: () => Promise.reject(new Error('nested transactions are not supported')),
   });
+  /** Inside a transaction the driver does not hold queries back by itself, so each one waits here for the one before it. */
+  const inOrder = (t: Runner): Db => {
+    const db = wrap(t);
+    let last: Promise<unknown> = Promise.resolve();
+    return { ...db, q: <T,>(text: string, params?: unknown[]) => { const mine = last.then(() => db.q<T>(text, params)); last = mine.catch(() => {}); return mine; } };
+  };
+  const tx = async <T,>(fn: (db: Db) => Promise<T>) => (await sql.begin((t) => fn(inOrder(t as unknown as Runner)))) as T;
   return {
     kind: 'postgres',
     q: wrap(sql).q,
-    // Both statements are sent at once, so the boundary costs no extra wait of its own.
-    within: async <T,>(company: string, text: string, params: unknown[] = []) => (await sql.begin(async (t) => [...(await Promise.all([t.unsafe(ENTER, entry(company)), t.unsafe(text, params as never[])]))[1]])) as T[],
-    tx: async <T,>(fn: (db: Db) => Promise<T>) => (await sql.begin((t) => fn(wrap(t as unknown as Runner)))) as T,
+    within: <T,>(company: string, text: string, params: unknown[] = []) => tx(async (d) => { await d.q(ENTER, entry(company)); return d.q<T>(text, params); }),
+    tx,
     exec: async (text) => void (await sql.unsafe(text)),
     migrate: async (text) => void (await sql.begin((t) => t.unsafe(text))),
   };

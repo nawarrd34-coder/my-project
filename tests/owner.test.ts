@@ -34,7 +34,7 @@ test('with nothing connected the overview says so and shows no figures', async (
 
 test('the overview counts what is in the records', async () => {
   await m.db.q(`update hq.integrations set status = 'connected', connected_at = now(), last_sync_at = now() where workspace = 'live' and provider in ('salla','whatsapp')`);
-  await order('1', 'new', 0); await order('2', 'new', 100); await order('3', 'in_progress', 5); await order('4', 'completed', 30, true);
+  await order('1', 'new', 0); await order('2', 'new', 100); await order('3', 'in_progress', 25); await order('4', 'completed', 30, true);
   await m.db.q(`insert into hq.order_work (workspace, order_id, assignee, assignee_user) values ('live','2','Sara',$1::uuid), ('live','4','Sara',$1::uuid)`, [sara]);
   await m.db.q(`insert into hq.conversations (workspace, id, customer_name, last_in_at, waiting_since) values ('live','c1','Huda', now(), now() - interval '3 hours'), ('live','c2','Reem', now(), null)`);
   await m.db.q(`insert into hq.messages (workspace, id, conversation_id, direction, body, at, sent_by, status) values ('live','m1','c1','in','Hi', now(), null, null), ('live','m2','c2','out','Hello', now(), 'Sara', 'sent'), ('live','m3','c2','out','Bye', now(), 'Sara', 'failed'), ('live','m4','c2','out','Old', now() - interval '3 days', 'Sara', 'sent')`);

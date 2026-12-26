@@ -67,7 +67,7 @@ App events, such as an uninstall, are sent without choosing them. `SALLA-KEY` co
 2. Let Supabase generate the database password, or use letters and digits only, so it fits in an address. Save it in a password manager.
 3. **Database > Settings > SSL Configuration:** turn on **Enforce SSL on incoming connections** and download the certificate there. With it the headquarters checks that it is really talking to your database.
 4. **Data API settings:** turn off **Automatically expose new tables**, and never add the schema `hq` to the exposed ones. The headquarters doesn't use the Data API.
-5. Press **Connect** and copy the **Transaction pooler** address (port 6543). Put the password in it. This is `DATABASE_URL`.
+5. Press **Connect** and copy the **Transaction pooler** address (port 6543), with the user Supabase shows there (`postgres.` and the project's reference). Put the password in it. This is `DATABASE_URL`. That user may create roles, which the separation between companies needs.
 
 A free project is paused after about a week with little use, and it has no automatic backups. That is acceptable for test data only.
 
@@ -110,9 +110,11 @@ Anyone can read the code today. A search of its history for common key formats f
 
 ### What was tested for this plan
 
-| Tested on 25 December 2026 | Result |
+| Tested on 25 and 26 December 2026 | Result |
 |---|---|
 | All headquarters tests through an encrypted connection pooler in transaction mode, the kind Supabase offers | Passed |
+| The same on 26 December with the separation between companies, as a database user with the rights Supabase gives, and a monitor in between. Supabase's pooler can mix up answers when a second query is sent before the first is answered, so the headquarters now never does that | Passed: 0 early queries in 90,000 |
+| First day on an empty database: ten visitors at once, the setup token, one owner only, background work, two people reading at the same moment | Passed |
 | A database server with an unknown certificate or another name | Refused |
 | Webhook addresses with the protection key added: Meta's check, signed and unsigned messages | Signed ones accepted, unsigned ones refused |
 | The real Supabase, Vercel, Salla, Meta and TikTok | **Not yet.** That is what this stage is for |
