@@ -26,15 +26,18 @@ The whole headquarters, without hosting, without a payment card and without anyt
 
 ## On your own computer
 
-1. Install the LTS version of Node.js.
-2. Download the branch as a ZIP file from GitHub (**Code > Download ZIP**, with `claude/eager-ritchie-riuc5t` selected) and unpack it.
-3. Open a terminal in that folder and run:
+1. Install the **LTS** version of [Node.js](https://nodejs.org), with the choices it proposes.
+2. Download [the project as a ZIP file](https://github.com/nawarrd34-coder/my-project/archive/refs/heads/claude/eager-ritchie-riuc5t.zip) and unpack it: on Windows right-click it, choose **Extract All** and enter `C:\youthstudio`; on a Mac double-click it.
+3. Open the unpacked folder, the one that contains `package.json`, in a terminal:
+   - **Windows:** click the address bar of the folder window, type `cmd` and press Enter. Use this Command Prompt, because PowerShell can refuse to run `npm`.
+   - **Mac:** open **Terminal**, type `cd` and a space, drag the folder into the window and press Enter.
+4. Run:
 
 ```bash
 npm run hq:local
 ```
 
-It installs what is missing, builds, and shows the address: `http://localhost:3000/hq`. Close it with Ctrl + C. The records stay for next time.
+It installs what is missing, builds, and shows the address: `http://localhost:3000/hq`. Close it with Ctrl + C. The records stay for next time. To move to a newer download, close it and copy the folder `.data` from the old folder into the new one.
 
 To try it on a phone on the same Wi-Fi:
 
