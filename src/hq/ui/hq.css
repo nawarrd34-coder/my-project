@@ -1,6 +1,8 @@
 /* Headquarters. Everything is scoped to .hq so the rest of the site keeps its own styles. */
 .hq { --bg: #171029; --panel: #1b1331; --raise: #261b43; --line: #3a2c5e; --ink: #f6f1ff; --soft: #c0b3d9; --dim: #9f91bd; --violet: #a47bff; --mint: #45e3b4; --warn: #f7c65b; --bad: #ff7a86;
   position: fixed; inset: 0; background: var(--bg); color: var(--ink); font: 500 14px/1.5 var(--font-sans); overflow: hidden; z-index: 1; text-align: left; }
+/* the company's own colour, light enough on the dark panels and dark enough under dark text */
+.hq[data-accent='teal'] { --violet: #3ecfd6; } .hq[data-accent='amber'] { --violet: #f0b352; } .hq[data-accent='rose'] { --violet: #ff8fb3; } .hq[data-accent='blue'] { --violet: #7fb0ff; }
 .hq *, .hq *::before { box-sizing: border-box; }
 :where(.hq) button { font: inherit; color: inherit; background: none; border: 0; cursor: pointer; padding: 0; text-align: inherit; }
 :where(.hq) :is(h2, h3, h4, p, ul, ol, dl, dd) { margin: 0; padding: 0; }
@@ -139,3 +141,4 @@
 }
 @media (prefers-reduced-motion: reduce) { .hq *, .hq-panel { animation: none !important; transition: none !important; } }
 @media print { body > * , .hq { position: static !important; } .hq { overflow: visible; background: #fff; color: #1b1331; --ink: #1b1331; --soft: #3c3060; --dim: #5d5180; --mint: #0b7a5c; --bad: #b3263b; } .hq-office, .hq-nav, .hq-logo, .hq-top, .hq-demo, .hq-panel > header, .no-print, .hq-toasts { display: none !important; } .hq-panel, .hq-panel.wide { position: static; width: auto; border: 0; box-shadow: none; background: #fff; overflow: visible; } .hq-body { overflow: visible; padding: 0; } .hq-card { background: #fff; border-color: #c9bfe0; break-inside: avoid; } .hq-tag { border: 1px solid #c9bfe0; background: #fff !important; color: #3c3060 !important; } }
+.hq-brandrow { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; } .hq .sr { position: absolute; width: 1px; height: 1px; opacity: 0; } .hq label.hq-btn { cursor: pointer; position: relative; } .hq label.hq-btn:focus-within { outline: 2px solid var(--mint); outline-offset: 2px; }

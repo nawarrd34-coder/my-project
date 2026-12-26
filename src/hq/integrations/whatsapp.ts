@@ -2,8 +2,9 @@ import { safeEqual } from '../core/crypto';
 import { one, q, tx } from '../db/client';
 import { publish } from '../core/events';
 import type { Workspace } from '../types';
+import { modeOf } from '../workspace';
 import { ApiError, apiFetch } from './http';
-import { claim, credentials, getIntegration, markConnected, markError, markSynced, patchAccount, setWhatsappOff } from './store';
+import { claim, credentials, getIntegration, hookPath, markConnected, markError, markSynced, patchAccount, setWhatsappOff } from './store';
 
 /*
  * WhatsApp Business Platform, Cloud API. Messages arrive only by webhook, so the inbox starts at the moment the
@@ -210,7 +211,7 @@ async function accountChanged(ws: Workspace, v: Json) {
 }
 
 export async function handleWhatsappEvent(ws: Workspace, payload: Json): Promise<void> {
-  const cred: Record<string, string> = ws === 'live' ? credentials(await getIntegration(ws, 'whatsapp')) : {}, own = cred.phoneNumberId;
+  const cred: Record<string, string> = modeOf(ws) === 'live' ? credentials(await getIntegration(ws, 'whatsapp')) : {}, own = cred.phoneNumberId;
   if (cred.off) return; // disconnected by the owner
   for (const entry of arr(payload.entry)) for (const change of arr(entry.changes)) {
     const v = obj(change.value), meta = obj(v.metadata), pid = str(meta.phone_number_id);
@@ -278,12 +279,11 @@ const waba = (c: Record<string, string>) => {
   return encodeURIComponent(c.businessAccountId);
 };
 
-const HOOK_PATH = '/api/webhooks/whatsapp';
 /** Where Meta really delivers this number's messages: the most specific address wins. Null when Meta doesn't say. */
-function deliversHere(v: unknown, key: string | undefined): boolean | null {
+function deliversHere(ws: Workspace, v: unknown, key: string | undefined): boolean | null {
   const w = obj(v), url = str(w.phone_number) ?? str(w.whatsapp_business_account) ?? str(w.application);
   if (!url) return null;
-  try { const u = new URL(url), base = process.env.HQ_PUBLIC_URL; return safeEqual(u.pathname.replace(/\/$/, ''), key ? `${HOOK_PATH}/${key}` : HOOK_PATH) && (!base || u.host === new URL(base).host); } catch { return false; }
+  try { const u = new URL(url), base = process.env.HQ_PUBLIC_URL; return safeEqual(u.pathname.replace(/\/$/, ''), key ? `${hookPath(ws, 'whatsapp')}/${key}` : hookPath(ws, 'whatsapp')) && (!base || u.host === new URL(base).host); } catch { return false; }
 }
 
 /** `subscribe` is only set when the owner presses Connect: it asks Meta to send this account's messages to our app. Through a partner nothing is changed, because the subscription is the partner's. */
@@ -299,7 +299,7 @@ export async function testWhatsapp(ws: Workspace, subscribe = false) {
       if (!(await subscribed())) await graph(ws, (c) => `${waba(c)}/subscribed_apps`, { method: 'POST' });
       webhooks = (await subscribed()) ? 'subscribed' : 'missing';
     }
-    const here = deliversHere(data.webhook_configuration, cred.deliveryKey);
+    const here = deliversHere(ws, data.webhook_configuration, cred.deliveryKey);
     if (here !== null && webhooks !== 'missing') webhooks = here ? 'subscribed' : 'elsewhere';
     await markConnected(ws, 'whatsapp', { ...prev, name: str(data.verified_name) ?? '', phone: str(data.display_phone_number) ?? '', quality: str(data.quality_rating) ?? '', webhooks, phoneApp: data.is_on_biz_app === true ? 'yes' : 'no' });
     await markSynced(ws, 'whatsapp');
@@ -330,7 +330,7 @@ async function target(ws: Workspace, conversationId: string): Promise<Target> {
 }
 async function send(ws: Workspace, t: Target, message: Json, body: string, by: string) {
   let id = `demo-out-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-  if (ws === 'live') {
+  if (modeOf(ws) === 'live') {
     const own = credentials(await getIntegration(ws, 'whatsapp')).phoneNumberId;
     if (own) await claim(ws, 'whatsapp', { id: own, name: '' });
     const to = t.customer_phone ? { to: t.customer_phone } : { recipient: t.user_id ?? t.id };
@@ -376,12 +376,12 @@ export function readTemplate(raw: unknown): Template | null {
   return { name, language, category: (str(t.category) ?? '').toLowerCase(), header, body: text, footer: str(part('FOOTER')?.text), buttons: buttons.map((x) => str(x.text) ?? ''), named, fields: [...read('header', header ?? '', obj(h?.example)), ...read('body', text, obj(b.example))] };
 }
 const DEMO_TEMPLATES = [
-  { name: 'order_update', language: 'ar', status: 'APPROVED', category: 'UTILITY', components: [{ type: 'BODY', text: 'مرحباً {{1}}، طلبك رقم {{2}} في الطريق إليك.', example: { body_text: [['سارة', '10234']] } }] },
-  { name: 'follow_up', language: 'en', status: 'APPROVED', category: 'UTILITY', components: [{ type: 'BODY', text: 'Hello, you wrote to YouthStudio earlier. Do you still need help? Reply to this message and we will continue.' }] },
+  { name: 'order_update', language: 'ar', status: 'APPROVED', category: 'UTILITY', components: [{ type: 'BODY', text: 'مرحباً {{1}}، طلبك رقم {{2}} جاهز. أرسلنا لك الملفات على البريد.', example: { body_text: [['سارة', '10234']] } }] },
+  { name: 'follow_up', language: 'en', status: 'APPROVED', category: 'UTILITY', components: [{ type: 'BODY', text: 'Hello, you wrote to us earlier. Do you still need help? Reply to this message and we will continue.' }] },
 ];
 export async function listTemplates(ws: Workspace): Promise<{ templates: Template[]; hidden: number }> {
-  const raw: unknown[] = ws === 'demo' ? [...DEMO_TEMPLATES] : [];
-  if (ws === 'live') for (let after: string | null = '', page = 0; after !== null && page < 10; page++) {
+  const raw: unknown[] = modeOf(ws) === 'demo' ? [...DEMO_TEMPLATES] : [];
+  if (modeOf(ws) === 'live') for (let after: string | null = '', page = 0; after !== null && page < 10; page++) {
     const r: Json = await graph(ws, (c) => `${waba(c)}/message_templates?fields=name,language,status,category,components,parameter_format&limit=100${after ? `&after=${encodeURIComponent(after)}` : ''}`);
     raw.push(...arr(r.data));
     after = obj(r.paging).next ? str(obj(obj(r.paging).cursors).after) : null;

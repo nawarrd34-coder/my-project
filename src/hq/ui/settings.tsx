@@ -3,7 +3,7 @@ import { useEffect, useState } from 'react';
 import { ROLE_PERMISSIONS } from '../core/permissions';
 import { ROSTER } from '../core/roster';
 import type { settingsView } from '../core/views';
-import { ago, date, ROLES, useHq, useLive } from './client';
+import { ago, date, markOf, ROLES, useHq, useLive } from './client';
 import { Btn, Card, Empty, Field, Form, Tabs, Tag } from './kit';
 import { Audit } from './offices';
 
@@ -18,7 +18,7 @@ export function SettingsView() {
   if (!own && !data) return <Empty>{error ?? 'Loading…'}</Empty>;
   return (
     <>
-      <Tabs label="Settings" value={tab} set={setTab} items={own ? [{ id: 'account', label: 'Account' }, { id: 'notify', label: 'Notifications' }] : [{ id: 'integrations', label: 'Integrations' }, { id: 'rules', label: 'Rules' }, { id: 'team', label: 'People and roles' }, { id: 'ai', label: 'AI and branding' }, { id: 'notify', label: 'Notifications' }, { id: 'account', label: 'Account' }, { id: 'log', label: 'Audit log' }]} />
+      <Tabs label="Settings" value={tab} set={setTab} items={own ? [{ id: 'account', label: 'Account' }, { id: 'notify', label: 'Notifications' }] : [{ id: 'integrations', label: 'Integrations' }, { id: 'rules', label: 'Rules' }, { id: 'team', label: 'People and roles' }, { id: 'ai', label: 'Company and AI' }, { id: 'notify', label: 'Notifications' }, { id: 'account', label: 'Account' }, { id: 'log', label: 'Audit log' }]} />
       {tab === 'integrations' && data && <Integrations d={data} />}{tab === 'rules' && data && <Rules d={data} />}{tab === 'team' && data && <People d={data} />}{tab === 'ai' && data && <Ai d={data} />}{tab === 'notify' && <Notify />}{tab === 'account' && <Account />}{tab === 'log' && data && (data.audit.length ? <Audit rows={data.audit as never} /> : <Empty>Nothing is recorded yet.</Empty>)}
     </>
   );
@@ -28,9 +28,9 @@ const Copy = ({ label, value }: { label: string; value: string }) => { const { t
 function Integrations({ d }: { d: Data }) {
   const { state } = useHq();
   if (state.workspace === 'demo') return <Card title="This is the demo workspace"><p className="hq-copy">Its data is generated and no platform is connected to it. Switch to the live workspace from the account menu to connect Salla, WhatsApp and TikTok.</p></Card>;
-  return <>{d.integrations.map((i) => <Integration key={i.provider} i={i} origin={d.origin} />)}</>;
+  return <>{d.integrations.map((i) => <Integration key={i.provider} i={i} d={d} />)}</>;
 }
-function Integration({ i, origin }: { i: Integ; origin: string }) {
+function Integration({ i, d: { origin, addresses } }: { i: Integ; d: Data }) {
   const { act, toast } = useHq(), p = i.provider, on = i.status === 'connected' || i.status === 'error', oauth = p !== 'whatsapp', [ask, setAsk] = useState(false);
   return (
     <Card title={TITLE[p]} aside={<Tag tone={i.status === 'connected' ? 'ok' : i.status === 'error' ? 'bad' : 'warn'}>{i.status === 'connected' ? `Connected${i.account ? `: ${i.account}` : ''}` : i.status === 'error' ? 'Failing' : i.missing.length ? 'Needs details' : 'Ready to connect'}</Tag>}>
@@ -40,8 +40,8 @@ function Integration({ i, origin }: { i: Integ; origin: string }) {
       {i.missingScopes.length > 0 && <p className="hq-copy bad">Permissions not granted: {i.missingScopes.map((s) => `${s.scope} (${s.gives.toLowerCase()})`).join(', ')}.</p>}
       <Form label="Save details" kind="soft" onSave={async (v) => { const r = await act('integration.save', { provider: p, values: v }); if (r !== undefined) toast('ok', 'Saved, encrypted.'); return r; }}>
         <div className="hq-grid">{i.fields.map((f) => <Field key={f.key} label={f.label} hint={f.fromEnv ? `Set by ${f.env} on the server` : f.hint}><input name={f.key} type={f.secret ? 'password' : 'text'} autoComplete="off" disabled={f.fromEnv} placeholder={f.set ? (f.value ?? 'Saved. Type to replace') : 'Not set'} /></Field>)}</div></Form>
-      {p === 'salla' && <><Copy label="Callback URL" value={`${origin}/api/hq/oauth/salla/callback`} /><Copy label="Webhook URL" value={`${origin}/api/webhooks/salla`} /><p className="hq-copy dim">In Salla Partners choose the scopes Orders (read and write), Products (read) and offline access, set the webhook security strategy to Signature, and subscribe to every event that begins with order. and every one that begins with product., plus app.store.authorize and app.uninstalled.</p>{on && !i.historyDone && <p className="hq-copy warn">Older orders are still loading. This takes several minutes for a busy store.</p>}</>}
-      {p === 'whatsapp' && <WhatsappSetup i={i} on={on} origin={origin} />}
+      {p === 'salla' && <><Copy label="Callback URL" value={`${origin}/api/hq/oauth/salla/callback`} /><Copy label="Webhook URL" value={addresses.salla} /><p className="hq-copy dim">In Salla Partners choose the scopes Orders (read and write), Products (read) and offline access, set the webhook security strategy to Signature, and subscribe to every event that begins with order. and every one that begins with product., plus app.store.authorize and app.uninstalled.</p>{on && !i.historyDone && <p className="hq-copy warn">Older orders are still loading. This takes several minutes for a busy store.</p>}</>}
+      {p === 'whatsapp' && <WhatsappSetup i={i} on={on} url={addresses.whatsapp} />}
       {p === 'tiktok' && <><Copy label="Redirect URI" value={`${origin}/api/hq/oauth/tiktok/callback`} /><p className="hq-copy dim">The TikTok app needs Login Kit with user.info.basic, user.info.stats and video.list. For your own account, create a Sandbox in the TikTok developer portal and add the account as a target user: that works without a review. A production app is reviewed by TikTok first. TikTok gives no access to comment texts, messages, daily views or audience details.</p></>}
       <div className="hq-row wrap">
         {oauth && <a className={`hq-btn main ${i.missing.filter((m) => m !== 'Webhook secret').length ? 'off' : ''}`} aria-disabled={i.missing.filter((m) => m !== 'Webhook secret').length > 0} href={i.missing.filter((m) => m !== 'Webhook secret').length ? undefined : `/api/hq/oauth/${p}/start`}>{on ? 'Connect again' : `Connect ${TITLE[p]}`}</a>}
@@ -68,8 +68,8 @@ function Previous({ i, id, from, to }: { i: Integ; id: string; from: string; to:
 }
 
 /** Two ways in: our own Meta app (a number that lives only here), or a Meta partner (a number that stays in the phone app). */
-function WhatsappSetup({ i, on, origin }: { i: Integ; on: boolean; origin: string }) {
-  const { act, toast } = useHq(), url = `${origin}/api/webhooks/whatsapp`, [key, setKey] = useState<string | null>(null), n = Number(i.importProgress);
+function WhatsappSetup({ i, on, url }: { i: Integ; on: boolean; url: string }) {
+  const { act, toast } = useHq(), [key, setKey] = useState<string | null>(null), n = Number(i.importProgress);
   const partner = async (v: boolean) => { const r = await act<{ key: string | null }>('whatsapp.partner', { on: v }); if (r) { setKey(r.key); toast('ok', v ? 'Copy the new address now. It is shown once.' : 'Only messages signed by your own Meta app are accepted now.'); } };
   return <>
     <Tabs label="How the number is used" value={i.partner ? 'partner' : 'own'} set={(v) => { if ((v === 'partner') !== i.partner) void partner(v === 'partner'); }} items={[{ id: 'own', label: 'Only in the headquarters' }, { id: 'partner', label: 'Also in the phone app' }]} />
@@ -114,11 +114,33 @@ function People({ d }: { d: Data }) {
 }
 const PERM: Record<string, string> = { 'orders.read': 'see orders', 'orders.customers': 'see customer details', 'orders.write': 'request order changes', 'whatsapp.read': 'see conversations', 'whatsapp.reply': 'reply to customers', 'social.read': 'see TikTok results', 'finance.read': 'see finance', 'finance.write': 'record expenses', 'tasks.read': 'see tasks', 'tasks.write': 'work on tasks', 'approvals.decide': 'approve', 'reports.read': 'read reports', 'meetings.run': 'run meetings', 'it.read': 'see systems', 'audit.read': 'read the audit log', 'settings.manage': 'change settings' };
 
+const ACCENT_NAMES = { violet: 'Violet', teal: 'Teal', amber: 'Amber', rose: 'Rose', blue: 'Blue' };
+/** Name, look and description of this company. The description also tells the assistant and reply drafts what the company does. */
+function Company({ d }: { d: Data }) {
+  const { act, toast, state } = useHq(), c = d.company, done = (r: unknown, text: string) => { if (r !== undefined) toast('ok', text); };
+  const upload = async (f: File | undefined) => {
+    if (!f) return;
+    if (f.size > 400_000) return toast('error', 'The logo is larger than 400 KB.');
+    const url = await new Promise<string>((ok, no) => { const r = new FileReader(); r.onload = () => ok(String(r.result)); r.onerror = () => no(r.error); r.readAsDataURL(f); });
+    done(await act('company.save', { logo: url.slice(url.indexOf(',') + 1) }), 'The new logo is in place.');
+  };
+  return (
+    <Card title="Your company">
+      <div className="hq-brandrow">{/* eslint-disable-next-line @next/next/no-img-element */}<img src={markOf(state)} alt="" className="hq-brandmark" />
+        <label className="hq-btn soft">Change logo<input type="file" accept="image/png,image/jpeg,image/webp" className="sr" onChange={(e) => { void upload(e.target.files?.[0]); e.target.value = ''; }} /></label>
+        {c.logo && <Btn kind="ghost" run={async () => done(await act('company.save', { logo: null }), 'Back to the standard logo.')}>Remove logo</Btn>}</div>
+      <Form label="Save company" reset={false} onSave={async (v) => { const r = await act('company.save', v); done(r === undefined ? r : true, 'Saved.'); return r; }}>
+        <div className="hq-grid"><Field label="Name"><input name="name" dir="auto" required maxLength={60} defaultValue={c.name} /></Field><Field label="Name in Arabic" hint="Used in Arabic reply drafts"><input name="nameAr" dir="auto" maxLength={60} defaultValue={c.nameAr ?? ''} /></Field>
+          <Field label="Colour"><select name="accent" defaultValue={c.accent}>{Object.entries(ACCENT_NAMES).map(([id, l]) => <option key={id} value={id}>{l}</option>)}</select></Field></div>
+        <Field label="What the company does" hint="The assistant and reply drafts read this. Leave out anything a customer should not hear."><textarea name="about" dir="auto" rows={3} maxLength={400} defaultValue={c.about} /></Field></Form>
+    </Card>
+  );
+}
 function Ai({ d }: { d: Data }) {
   const { act, toast } = useHq(), h = d.aiHealth;
   return <>
+    <Company d={d} />
     <Card title="AI" aside={<Tag tone={!d.aiReady ? 'warn' : h && !h.ok ? 'bad' : 'ok'}>{!d.aiReady ? 'Off' : h && !h.ok ? 'Failing' : 'On'}</Tag>}><p className="hq-copy">{d.aiReady ? 'AI writes report summaries, reply drafts, task recommendations and answers in the meeting room.' : 'Set ANTHROPIC_API_KEY on the server to turn it on. Until then reports have no written summary, reply drafts use a template, and the assistant answers a fixed set of questions straight from the records.'}</p><ul className="hq-list"><li>It never sends a message, changes an order, or approves anything.</li><li>A customer’s stored phone number is never sent to it. Customer names and messages are sent only when someone asks for a reply draft, a recommendation, or who is waiting.</li><li>HQ_AI=off turns it off without removing the key.</li></ul>{d.aiReady && <>{h ? <p className={`hq-copy ${h.ok ? 'dim' : 'bad'}`}>{h.ok ? `Last answered ${ago(h.at)}.` : `Last call failed ${ago(h.at)}. ${h.error}`}</p> : <p className="hq-copy dim">It has not been used yet.</p>}<Btn run={async () => { const r = await act<{ message: string }>('ai.test'); if (r) toast('ok', r.message); }}>Test the connection</Btn></>}</Card>
-    <Card title="Branding">{/* eslint-disable-next-line @next/next/no-img-element */}<img src="/brand/youth-studio-mark.png" alt="YouthStudio" className="hq-brandmark" /><p className="hq-copy">The logo is the file already in this project. The rooms and characters come from the visual references. Both live in the public folder and are replaced there.</p></Card>
   </>;
 }
 export const NOTIFY_KEY = 'hq-notify';

@@ -1,6 +1,4 @@
-import { errorResponse, requireSession } from '@/hq/core/auth';
+import { withSession } from '@/hq/core/auth';
 import { stateView } from '@/hq/core/views';
 
-export async function GET() {
-  try { return Response.json(await stateView(await requireSession())); } catch (e) { return errorResponse(e); }
-}
+export const GET = () => withSession(null, async (s) => Response.json(await stateView(s)));

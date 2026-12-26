@@ -4,6 +4,7 @@ import { runAgentOnTask, suggestReply } from '../agents/suggest';
 import { tick } from '../agents/tick';
 import { ask } from '../agents/assistant';
 import { one, q } from '../db/client';
+import { modeOf, workspaceOf } from '../workspace';
 import { REQUESTABLE, SALLA_STATUSES, stageFor, syncSalla, testSalla, updateOrderStatus } from '../integrations/salla';
 import { disconnect, saveCredentials, setDeliveryKey, settlePrevious } from '../integrations/store';
 import { syncTiktok } from '../integrations/tiktok';
@@ -15,6 +16,7 @@ import type { Permission, Role } from '../types';
 import { assertAttempts, changePassword, HttpError, noteAttempt, setPassword, type Session } from './auth';
 import { hashPassword, sha256 } from './crypto';
 import { demoReady, resetDemo, seedDemo, simulate, SIMULATIONS } from './demo';
+import { ACCENTS, saveCompany } from './company';
 import { audit, publish } from './events';
 import { can, ROLE_PERMISSIONS, visibleDepartments } from './permissions';
 import { rosterById } from './roster';
@@ -34,7 +36,9 @@ async function visibleTask(s: Session, taskId: string) {
   if (v && !v.includes(t.department)) throw new HttpError(403, 'Your role does not include this department.');
   return t;
 }
-const liveOnly = (s: Session) => { if (s.workspace !== 'live') throw new HttpError(400, 'Switch to the live workspace to change integrations.'); };
+/** Accounts, roles and company settings are the same in both workspaces. They are written down in the live one. */
+const live = (s: Session) => workspaceOf(s.companyId, 'live');
+const liveOnly = (s: Session) => { if (modeOf(s.workspace) !== 'live') throw new HttpError(400, 'Switch to the live workspace to change integrations.'); };
 
 const Decision = z.object({ id: uuid, decision: z.enum(['approved', 'rejected', 'changes']), note: z.string().max(1000).optional(), assignee: id.optional() });
 async function decide(s: Session, i: z.infer<typeof Decision>) {
@@ -94,7 +98,7 @@ export const ACTIONS = {
   'approval.decide': action('approvals.decide', Decision, decide),
   'order.work': action('orders.write', z.object({ orderId: id, assignee: uuid.nullable().optional(), progress: z.number().int().min(0).max(100).optional(), dueAt: z.string().datetime().nullable().optional() }), async (s, i) => {
     const ws = s.workspace; await ourOrder(s, i.orderId);
-    const who = i.assignee ? await one<{ name: string; role: Role; position: string | null }>('select u.name, u.role, e.id as position from hq.users u left join hq.employees e on e.user_id = u.id and e.workspace = $2 where u.id = $1::uuid and u.active', [i.assignee, ws]) : null;
+    const who = i.assignee ? await one<{ name: string; role: Role; position: string | null }>('select u.name, u.role, e.id as position from hq.users u left join hq.employees e on e.user_id = u.id and e.workspace = $2 where u.id = $1::uuid and u.active and u.company_id = $3', [i.assignee, ws, s.companyId]) : null;
     if (i.assignee && !who) throw new HttpError(404, 'This person has no active account.');
     if (who && !can(who.role, 'orders.write')) throw new HttpError(400, `${who.name}'s role can't work on orders. Change the role in Settings, or choose someone else.`);
     await q(`insert into hq.order_work as w (workspace, order_id, assignee, assignee_user, progress, due_at, updated_by) values ($1,$2,$3,$4::uuid,coalesce($5::int,0),$6::timestamptz,$7)
@@ -185,29 +189,29 @@ export const ACTIONS = {
   'report.generate': action('reports.read', z.object({ kind: z.enum(['daily', 'weekly', 'monthly']), complete: z.boolean().default(false) }), async (s, i) => ({ id: await saveReport(s.workspace, i.kind, { complete: i.complete }) })),
   'assistant.ask': action('reports.read', z.object({ question: text(600), history: z.array(z.object({ role: z.enum(['user', 'assistant']), text: z.string().max(4000) })).max(12).default([]) }), (s, i) => ask(s, i.question, i.history)),
   'sync.now': action('tasks.read', z.object({ provider: provider.optional() }), async (s, i) => {
-    if (s.workspace === 'demo') { await tick('demo', true); return { message: 'Demo checks ran. There is no real platform behind this workspace.' }; }
-    if (i.provider === 'salla') { const r = await syncSalla('live'); await runAllRules('live'); return { message: `Read ${r.orders} orders and ${r.products} products.${r.complete ? '' : ' Older orders are still loading.'}` }; }
-    if (i.provider === 'tiktok') { const r = await syncTiktok('live'); await runAllRules('live'); return { message: `Read ${r.videos} videos.` }; }
-    if (i.provider === 'whatsapp') { await testWhatsapp('live'); return { message: 'The number answers. Messages arrive by webhook.' }; }
-    return { message: (await tick('live', true)).join(', ') };
+    if (modeOf(s.workspace) === 'demo') { await tick(s.workspace, true); return { message: 'Demo checks ran. There is no real platform behind this workspace.' }; }
+    if (i.provider === 'salla') { const r = await syncSalla(s.workspace); await runAllRules(s.workspace); return { message: `Read ${r.orders} orders and ${r.products} products.${r.complete ? '' : ' Older orders are still loading.'}` }; }
+    if (i.provider === 'tiktok') { const r = await syncTiktok(s.workspace); await runAllRules(s.workspace); return { message: `Read ${r.videos} videos.` }; }
+    if (i.provider === 'whatsapp') { await testWhatsapp(s.workspace); return { message: 'The number answers. Messages arrive by webhook.' }; }
+    return { message: (await tick(s.workspace, true)).join(', ') };
   }),
-  'integration.save': action('settings.manage', z.object({ provider, values: z.record(z.string(), z.string().max(4000)) }), async (s, i) => { liveOnly(s); await saveCredentials('live', i.provider, i.values); await audit('live', s.name, 'integration.credentials', i.provider, { fields: Object.keys(i.values).filter((k) => i.values[k]) }); }),
+  'integration.save': action('settings.manage', z.object({ provider, values: z.record(z.string(), z.string().max(4000)) }), async (s, i) => { liveOnly(s); await saveCredentials(s.workspace, i.provider, i.values); await audit(live(s), s.name, 'integration.credentials', i.provider, { fields: Object.keys(i.values).filter((k) => i.values[k]) }); }),
   'integration.test': action('settings.manage', z.object({ provider }), async (s, i) => {
     liveOnly(s);
-    if (i.provider === 'salla') await testSalla('live'); else if (i.provider === 'whatsapp') await connectWhatsapp('live'); else await syncTiktok('live');
-    await audit('live', s.name, 'integration.test', i.provider);
+    if (i.provider === 'salla') await testSalla(s.workspace); else if (i.provider === 'whatsapp') await connectWhatsapp(s.workspace); else await syncTiktok(s.workspace);
+    await audit(live(s), s.name, 'integration.test', i.provider);
     return { message: 'The connection works.' };
   }),
-  'whatsapp.partner': action('settings.manage', z.object({ on: z.boolean() }), async (s, i) => { liveOnly(s); const key = await setDeliveryKey('live', i.on); await audit('live', s.name, i.on ? 'whatsapp.partner.address' : 'whatsapp.partner.off', 'whatsapp'); return { key }; }),
-  'whatsapp.import': action('settings.manage', z.object({}), async (s) => { liveOnly(s); await importPhoneApp('live'); await audit('live', s.name, 'whatsapp.import', 'whatsapp'); return { message: 'Asked. Keep the WhatsApp Business app open on the phone while the chats arrive.' }; }),
-  'integration.disconnect': action('settings.manage', z.object({ provider }), async (s, i) => { liveOnly(s); await disconnect('live', i.provider); await audit('live', s.name, 'integration.disconnect', i.provider); }),
+  'whatsapp.partner': action('settings.manage', z.object({ on: z.boolean() }), async (s, i) => { liveOnly(s); const key = await setDeliveryKey(s.workspace, i.on); await audit(live(s), s.name, i.on ? 'whatsapp.partner.address' : 'whatsapp.partner.off', 'whatsapp'); return { key }; }),
+  'whatsapp.import': action('settings.manage', z.object({}), async (s) => { liveOnly(s); await importPhoneApp(s.workspace); await audit(live(s), s.name, 'whatsapp.import', 'whatsapp'); return { message: 'Asked. Keep the WhatsApp Business app open on the phone while the chats arrive.' }; }),
+  'integration.disconnect': action('settings.manage', z.object({ provider }), async (s, i) => { liveOnly(s); await disconnect(s.workspace, i.provider); await audit(live(s), s.name, 'integration.disconnect', i.provider); }),
   'integration.previous': action('settings.manage', z.object({ provider, keep: z.boolean(), to: id }), async (s, i) => {
     liveOnly(s);
-    const r = await settlePrevious('live', i.provider, i.keep, i.to);
+    const r = await settlePrevious(s.workspace, i.provider, i.keep, i.to);
     if (!r) throw new HttpError(409, 'There is nothing to decide: only one account is connected.');
-    await audit('live', s.name, i.keep ? 'integration.previous_kept' : 'integration.previous_erased', i.provider, r);
+    await audit(live(s), s.name, i.keep ? 'integration.previous_kept' : 'integration.previous_erased', i.provider, r);
     // A failure is recorded and shown on the card; the decision itself is done.
-    await (i.provider === 'salla' ? testSalla('live') : i.provider === 'whatsapp' ? testWhatsapp('live', true) : syncTiktok('live')).catch(() => {});
+    await (i.provider === 'salla' ? testSalla(s.workspace) : i.provider === 'whatsapp' ? testWhatsapp(s.workspace, true) : syncTiktok(s.workspace)).catch(() => {});
     return { message: i.keep ? 'Kept. Both accounts are now counted together.' : 'Erased. The new account is read within a few minutes.' };
   }),
   'settings.save': action('settings.manage', OperationsSettings.partial(), async (s, i) => {
@@ -219,23 +223,23 @@ export const ACTIONS = {
     await runAllRules(s.workspace);
   }),
   'user.add': action('settings.manage', z.object({ name: text(80), email: z.string().email().max(200), role: z.enum(roles), password: z.string().min(10).max(200) }), async (s, i) => {
-    const r = await q('insert into hq.users (email, name, role, password_hash) values ($1,$2,$3,$4) on conflict (email) do nothing returning id', [i.email.toLowerCase(), i.name, i.role, await hashPassword(i.password)]);
+    const r = await q('insert into hq.users (email, name, role, password_hash, company_id) values ($1,$2,$3,$4,$5) on conflict (email) do nothing returning id', [i.email.toLowerCase(), i.name, i.role, await hashPassword(i.password), s.companyId]);
     if (!r.length) throw new HttpError(409, 'Someone already uses this email.');
-    await audit('live', s.name, 'user.add', i.email, { role: i.role });
+    await audit(live(s), s.name, 'user.add', i.email, { role: i.role });
     await publish(s.workspace, 'settings');
   }),
   'account.password': action(null, z.object({ current: z.string().min(1).max(200), next: z.string().min(10).max(200) }), async (s, i) => {
     const keys = [{ key: sha256(`password:${s.userId}`), max: 8 }];
     await assertAttempts(keys);
     try { await changePassword(s, i.current, i.next); } catch (e) { await noteAttempt(keys); throw e; }
-    await audit('live', s.email, 'auth.password_changed');
+    await audit(live(s), s.email, 'auth.password_changed');
   }),
   'user.password': action('settings.manage', z.object({ id: uuid, password: z.string().min(10).max(200) }), async (s, i) => {
     if (i.id === s.userId) throw new HttpError(400, 'Change your own password under Account.');
-    const u = await one<{ email: string }>('select email from hq.users where id = $1::uuid', [i.id]);
+    const u = await one<{ email: string }>('select email from hq.users where id = $1::uuid and company_id = $2', [i.id, s.companyId]);
     if (!u) throw new HttpError(404, 'This account no longer exists.');
     await setPassword(i.id, i.password, null);
-    await audit('live', s.name, 'user.password_reset', u.email);
+    await audit(live(s), s.name, 'user.password_reset', u.email);
     await publish(s.workspace, 'settings');
   }),
   'ai.test': action('settings.manage', z.object({}), async (s) => {
@@ -254,22 +258,31 @@ export const ACTIONS = {
   }),
   'user.update': action('settings.manage', z.object({ id: uuid, role: z.enum(roles).optional(), active: z.boolean().optional() }), async (s, i) => {
     if (i.id === s.userId) throw new HttpError(400, 'You can\'t change your own access.');
-    await q('update hq.users set role = coalesce($2, role), active = coalesce($3::boolean, active) where id = $1::uuid', [i.id, i.role ?? null, i.active ?? null]);
+    const r = await q('update hq.users set role = coalesce($2, role), active = coalesce($3::boolean, active) where id = $1::uuid and company_id = $4 returning id', [i.id, i.role ?? null, i.active ?? null, s.companyId]);
+    if (!r.length) throw new HttpError(404, 'This account no longer exists.');
     if (i.active === false) await q('delete from hq.sessions where user_id = $1::uuid', [i.id]);
-    await audit('live', s.name, 'user.update', i.id, { role: i.role, active: i.active });
+    await audit(live(s), s.name, 'user.update', i.id, { role: i.role, active: i.active });
     await publish(s.workspace, 'settings');
   }),
   'employee.link': action('settings.manage', z.object({ id, userId: uuid.nullable() }), async (s, i) => {
     if (rosterById[i.id]?.kind !== 'person') throw new HttpError(400, 'Agents can\'t be linked to an account.');
-    for (const ws of ['live', 'demo']) await q(`update hq.employees set user_id = $3::uuid, name = coalesce((select name from hq.users where id = $3::uuid), $4) where workspace = $1 and id = $2`, [ws, i.id, i.userId, rosterById[i.id].name]);
-    await audit('live', s.name, 'employee.link', i.id, { userId: i.userId });
+    const who = i.userId ? await one<{ name: string }>('select name from hq.users where id = $1::uuid and company_id = $2', [i.userId, s.companyId]) : null;
+    if (i.userId && !who) throw new HttpError(404, 'This account no longer exists.');
+    for (const mode of ['live', 'demo'] as const) await q('update hq.employees set user_id = $3::uuid, name = $4 where workspace = $1 and id = $2', [workspaceOf(s.companyId, mode), i.id, i.userId, who?.name ?? rosterById[i.id].name]);
+    await audit(live(s), s.name, 'employee.link', i.id, { userId: i.userId });
     await publish(s.workspace, 'employees');
   }),
-  'workspace.switch': action(null, z.object({ to: z.enum(['live', 'demo']) }), async (s, i) => {
-    if (i.to === 'demo' && !(await demoReady())) await seedDemo();
-    await q('update hq.sessions set workspace = $2 where token_hash = $1', [s.tokenHash, i.to]);
+  'company.save': action('settings.manage', z.object({ name: text(60).optional(), nameAr: z.string().trim().max(60).optional(), about: z.string().trim().max(400).optional(), accent: z.enum(ACCENTS).optional(), logo: z.string().max(600_000).nullable().optional() }), async (s, i) => {
+    await saveCompany(s.companyId, i);
+    await audit(live(s), s.name, 'company.save', Object.keys(i).join(', '));
+    await publish(s.workspace, 'settings');
   }),
-  'demo.reset': action('settings.manage', z.object({ seed: z.boolean().default(true) }), async (_s, i) => { if (i.seed) await seedDemo(); else await resetDemo(); }),
-  'demo.simulate': action('tasks.write', z.object({ kind: z.enum(SIMULATIONS) }), async (s, i) => { if (s.workspace !== 'demo') throw new HttpError(400, 'Simulations only exist in the demo workspace.'); return { message: await simulate(i.kind) }; }),
+  'workspace.switch': action(null, z.object({ to: z.enum(['live', 'demo']) }), async (s, i) => {
+    const to = workspaceOf(s.companyId, i.to);
+    if (i.to === 'demo' && !(await demoReady(to))) await seedDemo(to);
+    await q('update hq.sessions set workspace = $2 where token_hash = $1', [s.tokenHash, to]);
+  }),
+  'demo.reset': action('settings.manage', z.object({ seed: z.boolean().default(true) }), async (s, i) => { const ws = workspaceOf(s.companyId, 'demo'); if (i.seed) await seedDemo(ws); else await resetDemo(ws); }),
+  'demo.simulate': action('tasks.write', z.object({ kind: z.enum(SIMULATIONS) }), async (s, i) => { if (modeOf(s.workspace) !== 'demo') throw new HttpError(400, 'Simulations only exist in the demo workspace.'); return { message: await simulate(s.workspace, i.kind) }; }),
 } as const;
 export type ActionName = keyof typeof ACTIONS;

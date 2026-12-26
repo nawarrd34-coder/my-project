@@ -5,9 +5,10 @@ import { open, seal } from '../core/crypto';
 import { publish } from '../core/events';
 import { putSetting } from '../core/settings';
 import type { Provider, Workspace } from '../types';
+import { companyOf, FIRST } from '../workspace';
 
 export interface IntegrationRow {
-  provider: Provider; status: 'not_configured' | 'configured' | 'connected' | 'error';
+  workspace: Workspace;  provider: Provider; status: 'not_configured' | 'configured' | 'connected' | 'error';
   credentials_enc: string | null; tokens_enc: string | null; scopes: string;
   account: Record<string, string>; cursor: Record<string, unknown>;
   connected_at: string | null; token_expires_at: string | null; last_sync_at: string | null; last_event_at: string | null;
@@ -42,11 +43,16 @@ export async function getIntegration(ws: Workspace, p: Provider): Promise<Integr
   return (await one<IntegrationRow>('select * from hq.integrations where workspace = $1 and provider = $2', [ws, p]))!;
 }
 
+/** Keys set on the server belong to whoever runs it, which is the first company. Every other company enters its own. */
+export const fromServer = (row: Pick<IntegrationRow, 'workspace'>, env: string) => (companyOf(row.workspace) === FIRST ? process.env[env]?.trim() || undefined : undefined);
+/** Where a platform delivers this company's events. */
+export const hookPath = (ws: Workspace, p: 'salla' | 'whatsapp') => (companyOf(ws) === FIRST ? `/api/webhooks/${p}` : `/api/webhooks/company/${companyOf(ws)}/${p}`);
+
 export function credentials(row: IntegrationRow): Record<string, string> {
   const saved = row.credentials_enc ? open<Record<string, string>>(row.credentials_enc) : {};
   const out: Record<string, string> = {};
   for (const f of CREDENTIAL_FIELDS[row.provider]) {
-    const v = process.env[f.env]?.trim() || saved[f.key];
+    const v = fromServer(row, f.env) || saved[f.key];
     if (v) out[f.key] = v;
   }
   if (row.provider === 'whatsapp' && saved.deliveryKey) out.deliveryKey = saved.deliveryKey;

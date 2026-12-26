@@ -88,7 +88,7 @@ const order = (id: number, slug: string, h: number, total = 100) => ({ id, refer
 
 type M = typeof import('./hq.modules');
 let m: M;
-const owner = { userId: '00000000-0000-0000-0000-000000000001', name: 'Owner', email: 'o@example.com', role: 'owner' as const, workspace: 'live' as const, tokenHash: 'x' };
+const owner = { userId: '00000000-0000-0000-0000-000000000001', name: 'Owner', email: 'o@example.com', role: 'owner' as const, companyId: 'first', company: 'YouthStudio', workspace: 'live' as const, tokenHash: 'x' };
 const act = async (name: string, input: unknown, s: object = owner) => {
   const a = m.actions.ACTIONS[name as keyof typeof m.actions.ACTIONS];
   return a.run(s as never, a.schema.parse(input)) as Promise<never>;
@@ -629,7 +629,7 @@ test('AI: written by Claude when it answers, plain records when it does not, and
 
 test('passwords: changing one signs out other devices, and guessing is limited in the database', async () => {
   const u = await row<{ id: string }>(`select id from hq.users where email = 'boss@example.com'`), me = { ...owner, userId: u.id, email: 'boss@example.com', tokenHash: 'mine' };
-  for (const t of ['mine', 'other']) await m.db.q(`insert into hq.sessions (token_hash, user_id, expires_at) values ($1, $2::uuid, now() + interval '1 day')`, [t, u.id]);
+  for (const t of ['mine', 'other']) await m.db.q(`insert into hq.sessions (workspace, token_hash, user_id, expires_at) values ('live', $1, $2::uuid, now() + interval '1 day')`, [t, u.id]);
   await assert.rejects(act('account.password', { current: 'wrong', next: 'another-long-one' }, me), /not correct/);
   await act('account.password', { current: 'a-long-password', next: 'another-long-one' }, me);
   assert.deepEqual(await m.db.q('select token_hash from hq.sessions where user_id = $1::uuid', [u.id]), [{ token_hash: 'mine' }]);
@@ -653,7 +653,7 @@ test('an event that was given up on can be tried again by hand', async () => {
 test('demo data stays in the demo workspace and simulations use the real pipeline', async () => {
   const live = async () => (await m.db.q<{ n: number }>(`select (select count(*) from hq.orders where workspace='live')::int + (select count(*) from hq.messages where workspace='live')::int + (select count(*) from hq.tasks where workspace='live')::int as n`))[0].n;
   const before = await live();
-  await m.demo.seedDemo();
+  await m.demo.seedDemo('demo');
   const demo = { ...owner, workspace: 'demo' as const };
   const n = async () => (await m.db.q<{ n: number }>(`select count(*)::int as n from hq.orders where workspace='demo'`))[0].n, a = await n();
   assert.ok(a > 150);
@@ -866,7 +866,7 @@ test('WhatsApp: unread counts what our team has not opened, and opening is not a
 });
 
 test('WhatsApp: a new conversation is a first contact, and activity is given by day, week and month', async () => {
-  await m.db.q(`update hq.messages set at = now() where at > now()`); // a test above stamps one slightly ahead
+  await m.db.q(`update hq.messages set at = now() - interval '1 second' where at > now() - interval '1 second'`); // a test above stamps one slightly ahead
   const v = await wview(), t = v.trend;
   assert.equal(t.daily.at(-1)!.started, v.now.new_today); assert.equal(t.daily.length, 14);
   const [n] = await m.db.q<{ i: number; o: number }>(`select count(*) filter (where direction = 'in')::int as i, count(*) filter (where direction = 'out')::int as o from hq.messages where workspace = 'live' and at >= $1::timestamptz`, [m.time.dayStart(new Date()).toISOString()]);

@@ -18,6 +18,8 @@ export interface Hq {
   can(p: Permission): boolean;
   refresh(): void;
 }
+/** The company's own logo, or the mark of the platform until it has one. */
+export const markOf = (s: HqState) => s.company.logo ?? '/brand/youth-studio-mark.png';
 export const HqContext = createContext<Hq | null>(null);
 export const useHq = () => useContext(HqContext)!;
 

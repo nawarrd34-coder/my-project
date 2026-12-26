@@ -1,5 +1,7 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { mkdirSync } from 'node:fs';
 import path from 'node:path';
+import { workspaceOf } from '../workspace';
 import { MIGRATIONS } from './migrations';
 
 /**
@@ -17,7 +19,11 @@ export interface Db {
 
 interface Engine extends Db {
   kind: 'postgres' | 'embedded';
+  /** One statement inside a company's boundary. */
+  within<T = Record<string, unknown>>(company: string, text: string, params?: unknown[]): Promise<T[]>;
   exec(sql: string): Promise<void>;
+  /** Several statements in one transaction: all of them, or none. */
+  migrate(sql: string): Promise<void>;
 }
 
 /**
@@ -42,6 +48,13 @@ export function explainConnection(err: unknown): unknown {
   return /CERT|VERIFY|SELF_SIGNED/.test(code) ? new Error("The database could not prove its identity, so nothing was sent to it. Save your provider's CA certificate as DATABASE_CA_CERT and check the address in DATABASE_URL.", { cause: err }) : err;
 }
 
+/**
+ * The database's own boundary between companies. For the length of one transaction the connection becomes `hq_company`, a role that
+ * is held to row level security, and names the company it works for. A query that forgets its `where workspace = $1` finds nothing of others.
+ */
+const ENTER = `select set_config('hq.company', $1, true), set_config('hq.live', $2, true), set_config('hq.demo', $3, true), set_config('role', 'hq_company', true)`;
+const entry = (company: string) => [company, workspaceOf(company, 'live'), workspaceOf(company, 'demo')];
+
 async function openPostgres(url: string): Promise<Engine> {
   const { default: postgres } = await import('postgres');
   // prepare:false keeps Supabase's transaction pooler (port 6543) working.
@@ -54,8 +67,11 @@ async function openPostgres(url: string): Promise<Engine> {
   return {
     kind: 'postgres',
     q: wrap(sql).q,
+    // Both statements are sent at once, so the boundary costs no extra wait of its own.
+    within: async <T,>(company: string, text: string, params: unknown[] = []) => (await sql.begin(async (t) => [...(await Promise.all([t.unsafe(ENTER, entry(company)), t.unsafe(text, params as never[])]))[1]])) as T[],
     tx: async <T,>(fn: (db: Db) => Promise<T>) => (await sql.begin((t) => fn(wrap(t as unknown as Runner)))) as T,
     exec: async (text) => void (await sql.unsafe(text)),
+    migrate: async (text) => void (await sql.begin((t) => t.unsafe(text))),
   };
 }
 
@@ -71,8 +87,10 @@ async function openEmbedded(dir: string | undefined): Promise<Engine> {
   return {
     kind: 'embedded',
     q: wrap(pg).q,
+    within: async <T,>(company: string, text: string, params: unknown[] = []) => (await pg.transaction(async (t) => { await t.query(ENTER, entry(company)); return (await t.query<T>(text, params)).rows; })) as T[],
     tx: async <T,>(fn: (db: Db) => Promise<T>) => (await pg.transaction((t) => fn(wrap(t as unknown as Runner)))) as T,
     exec: async (text) => void (await pg.exec(text)),
+    migrate: async (text) => void (await pg.transaction((t) => t.exec(text))),
   };
 }
 
@@ -81,8 +99,7 @@ async function migrate(db: Engine) {
   for (const m of MIGRATIONS) {
     if ((await db.q('select 1 from hq.migrations where id = $1', [m.id])).length) continue;
     // The insert comes first: a second instance migrating at the same time waits on it, then fails cleanly.
-    await db.exec(`begin; insert into hq.migrations (id) values ('${m.id}'); ${m.sql}; commit;`).catch(async (err) => {
-      await db.exec('rollback').catch(() => {});
+    await db.migrate(`insert into hq.migrations (id) values ('${m.id}'); ${m.sql}`).catch(async (err) => {
       if (!(await db.q('select 1 from hq.migrations where id = $1', [m.id])).length) throw err;
     });
   }
@@ -113,23 +130,38 @@ export function db(): Promise<Engine> {
   return store.__hqDb;
 }
 
+const scopes = globalThis as unknown as { __hqScope?: AsyncLocalStorage<string | null> };
+const scope = (scopes.__hqScope ??= new AsyncLocalStorage<string | null>());
+/** The company the running code works for, or null for the server's own work: signing in, migrations, listing companies. */
+export const currentCompany = () => scope.getStore() ?? null;
+/** Everything `fn` reads or writes, however deep, stays inside one company. A company's work can never open another's. */
+export function asCompany<T>(company: string, fn: () => Promise<T>): Promise<T> {
+  const now = currentCompany();
+  if (now && now !== company) return Promise.reject(new Error('Work for one company can not open the records of another.'));
+  return scope.run(company, fn);
+}
+/** For the few tables that belong to the server and hold no business data: locks and sign-in counters. */
+export const asSystem = <T>(fn: () => Promise<T>): Promise<T> => scope.run(null, fn);
+
 export async function q<T = Record<string, unknown>>(text: string, params: unknown[] = []): Promise<T[]> {
-  return (await db()).q<T>(text, params);
+  const e = await db(), company = currentCompany();
+  return company ? e.within<T>(company, text, params) : e.q<T>(text, params);
 }
 export async function one<T = Record<string, unknown>>(text: string, params: unknown[] = []): Promise<T | null> {
   return (await q<T>(text, params))[0] ?? null;
 }
 export async function tx<T>(fn: (db: Db) => Promise<T>): Promise<T> {
-  return (await db()).tx(fn);
+  const e = await db(), company = currentCompany();
+  return e.tx(async (d) => { if (company) await d.q(ENTER, entry(company)); return fn(d); });
 }
 
 /** Takes a named lock for `seconds`; false when another instance holds it. */
 export async function lease(name: string, seconds: number): Promise<boolean> {
-  const rows = await q(
+  const rows = await asSystem(() => q(
     `insert into hq.leases (name, until) values ($1, now() + make_interval(secs => $2::int))
      on conflict (name) do update set until = excluded.until where hq.leases.until < now() returning name`,
     [name, seconds],
-  );
+  ));
   return rows.length > 0;
 }
-export const release = (name: string) => q('delete from hq.leases where name = $1', [name]);
+export const release = (name: string) => asSystem(() => q('delete from hq.leases where name = $1', [name]));

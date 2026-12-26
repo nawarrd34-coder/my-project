@@ -1,4 +1,5 @@
 import { q } from '../db/client';
+import { workspaceOf } from '../workspace';
 import { delayedOrders } from '../agents/rules';
 import type { EmployeeState, Provider, Workspace } from '../types';
 import { ROSTER, rosterById } from './roster';
@@ -7,6 +8,15 @@ import { getSettings } from './settings';
 export async function ensureWorkspace(ws: Workspace) {
   for (const r of ROSTER) await q('insert into hq.employees (workspace, id, name, role) values ($1,$2,$3,$4) on conflict do nothing', [ws, r.id, r.name, r.role]);
   for (const p of ['salla', 'whatsapp', 'tiktok']) await q('insert into hq.integrations (workspace, provider) values ($1,$2) on conflict do nothing', [ws, p]);
+}
+
+/** Gives a company its two workspaces and puts the owner in the owner's chair. */
+export async function furnish(company: string, ownerId: string, ownerName: string) {
+  for (const mode of ['live', 'demo'] as const) {
+    const ws = workspaceOf(company, mode);
+    await ensureWorkspace(ws);
+    await q(`update hq.employees set user_id = $2::uuid, name = $3 where workspace = $1 and id = 'ceo'`, [ws, ownerId, ownerName]);
+  }
 }
 
 export interface StateFacts {

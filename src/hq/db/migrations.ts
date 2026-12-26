@@ -3,9 +3,12 @@
  *
  * Everything lives in the private `hq` schema. On Supabase that schema is not exposed through the
  * public REST API, and row level security is switched on with no policies as a second lock, so only
- * the server's own connection can read these tables.
+ * the server's own connection can read these tables. Since 006 the server gives that connection up for
+ * the role `hq_company` while it works for a company, and the policies there show it that company only.
  *
- * `workspace` is 'live' or 'demo' on every business row: demo data can never leak into live totals.
+ * `workspace` on every business row names the company and whether it is live or demo data (src/hq/workspace.ts).
+ *
+ * A new table needs: row level security on, a grant to `hq_company`, and a policy. tests/companies.test.ts fails without.
  */
 export const MIGRATIONS: { id: string; sql: string }[] = [
   {
@@ -244,6 +247,50 @@ alter table hq.order_work enable row level security;
 alter table hq.order_notes enable row level security;
 -- Payments were not stored before: read the store's history again.
 update hq.integrations set cursor = '{}' where provider = 'salla';
+`,
+  },
+  {
+    id: '006_companies',
+    sql: `
+create table hq.companies (
+  id text primary key check (id ~ '^[a-z0-9]{3,40}$'), name text not null, name_ar text, about text not null default '',
+  accent text not null default 'violet', logo bytea, logo_mime text, logo_at timestamptz,
+  active boolean not null default true, created_at timestamptz not null default now()
+);
+-- Everything stored until now belongs to the first company.
+insert into hq.companies (id, name, name_ar, about) values ('first', 'YouthStudio', 'يوث ستوديو', 'A company in Riyadh that sells digital products: an order is reviewed, carried out and completed, and nothing is shipped.');
+alter table hq.users add column company_id text not null default 'first' references hq.companies(id);
+alter table hq.users alter column company_id drop default; -- from here on, forgetting the company is an error and never access to the first one
+create index on hq.users (company_id);
+alter table hq.sessions drop constraint sessions_workspace_check, alter column workspace drop default,
+  add constraint sessions_workspace_check check (workspace ~ '^([a-z0-9]{3,40}:)?(live|demo)$');
+
+-- The role the server works as while it serves one company. It owns nothing, can't sign in, and is held to the policies below.
+do $$ begin
+  if not exists (select 1 from pg_roles where rolname = 'hq_company') then
+    begin create role hq_company nologin; exception when duplicate_object or unique_violation then null; end; -- another database on this server just did
+  end if;
+  if not pg_has_role(current_user, 'hq_company', 'usage') or not (select rolsuper from pg_roles where rolname = current_user) then execute format('grant hq_company to %I', current_user); end if;
+exception when insufficient_privilege then
+  raise exception 'The database user % can not create the role hq_company, which keeps companies apart. Connect as a user with CREATEROLE, or have the role created and granted to it.', current_user;
+end $$;
+grant usage on schema hq to hq_company;
+do $$ declare t record; mine text := '(workspace in (current_setting(''hq.live'', true), current_setting(''hq.demo'', true)))'; begin
+  for t in select table_name from information_schema.columns where table_schema = 'hq' and column_name = 'workspace' loop
+    execute format('grant select, insert, update, delete on hq.%I to hq_company', t.table_name);
+    execute format('create policy own_company on hq.%I to hq_company using %s with check %s', t.table_name, mine, mine);
+  end loop;
+end $$;
+grant select, insert on hq.task_events to hq_company;
+create policy own_company on hq.task_events to hq_company using (exists (select 1 from hq.tasks t where t.id = task_id)) with check (exists (select 1 from hq.tasks t where t.id = task_id));
+grant select, insert, update on hq.users to hq_company;
+create policy own_company on hq.users to hq_company using (company_id = current_setting('hq.company', true)) with check (company_id = current_setting('hq.company', true));
+alter table hq.companies enable row level security;
+grant select, update (name, name_ar, about, accent, logo, logo_mime, logo_at) on hq.companies to hq_company;
+create policy own_company on hq.companies to hq_company using (id = current_setting('hq.company', true)) with check (id = current_setting('hq.company', true));
+-- Locks and sign-in counters are the server's own. No company can read them.
+create policy server_only on hq.leases to hq_company using (false);
+create policy server_only on hq.login_attempts to hq_company using (false);
 `,
   },
 ];

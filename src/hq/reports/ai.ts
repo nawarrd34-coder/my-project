@@ -1,5 +1,7 @@
 import Anthropic from '@anthropic-ai/sdk';
 import { putSetting } from '../core/settings';
+import { currentCompany } from '../db/client';
+import { FIRST, workspaceOf } from '../workspace';
 import type { ReportData } from './report';
 
 export const HQ_MODEL = process.env.HQ_AI_MODEL?.trim() || 'claude-opus-5-6';
@@ -13,7 +15,7 @@ const reason = (err: unknown) => (err instanceof Anthropic.APIError ? `${err.sta
 export async function noteAi(err: unknown = null): Promise<string | null> {
   const error = err === null ? null : reason(err);
   if (error) console.warn('[hq] AI skipped:', error);
-  await putSetting('live', 'ai', { ok: !error, at: new Date().toISOString(), error } satisfies AiHealth).catch(() => {});
+  await putSetting(workspaceOf(currentCompany() ?? FIRST, 'live'), 'ai', { ok: !error, at: new Date().toISOString(), error } satisfies AiHealth).catch(() => {});
   return error;
 }
 
@@ -40,6 +42,6 @@ export async function testAi(): Promise<string | null> {
 }
 
 export const narrate = (d: ReportData) =>
-  complete('You brief the owner of a Saudi e-commerce and content company. Write 3 to 5 sentences: what changed, what needs attention first, and why. No headings, no lists.', {
+  complete('You brief the owner of a company. Write 3 to 5 sentences: what changed, what needs attention first, and why. No headings, no lists.', {
     ...d, issues: d.issues.map((i) => ({ title: i.title.replace(/ from .*$/, ''), priority: i.priority })), // customer names stay out of the prompt
   });

@@ -4,6 +4,7 @@ import { getSettings, type OperationsSettings } from '../core/settings';
 import { clearRule, createTask, setStatus } from '../core/tasks';
 import { safeFetch } from '@/lib/security/safeFetch';
 import type { OrderStage, Priority, Provider, Workspace } from '../types';
+import { modeOf } from '../workspace';
 
 /**
  * The agents' own work. Each function checks real rows, opens a task when a condition starts and closes it
@@ -187,7 +188,7 @@ export async function checkSystems(ws: Workspace) {
     let closed = await clearRule(ws, 'integration-down', bad.map((b) => `integration-down:${b.provider}`), 'The connection works again.', 'it');
     const { websiteUrl } = await getSettings(ws);
     let site = '';
-    if (websiteUrl && ws === 'live') {
+    if (websiteUrl && modeOf(ws) === 'live') {
       const c = await checkSite(websiteUrl);
       await q('insert into hq.site_checks (workspace, url, ok, status, ms, error) values ($1,$2,$3::boolean,$4::int,$5::int,$6)', [ws, websiteUrl, c.ok, c.status, c.ms, c.error]);
       const last = await q<{ ok: boolean }>('select ok from hq.site_checks where workspace = $1 and url = $2 order by at desc limit 2', [ws, websiteUrl]);

@@ -2,12 +2,14 @@ import { one, q } from '../db/client';
 import { delayedOrders, delayLimit, median, pendingPayments, type VideoRow } from '../agents/rules';
 import { missingScopes } from '../integrations/tiktok';
 import { WINDOW_FROM, windowOpen } from '../integrations/whatsapp';
-import { CREDENTIAL_FIELDS, credentials, missingCredentials, type IntegrationRow } from '../integrations/store';
+import { CREDENTIAL_FIELDS, credentials, fromServer, hookPath, missingCredentials, type IntegrationRow } from '../integrations/store';
 import { aiReady, type AiHealth } from '../reports/ai';
 import { backlog, baseline, coverage, metrics, type Metrics } from '../reports/metrics';
 import { change } from '../reports/report';
 import type { OrderStage, PaymentState, Provider, Role, Task, Workspace } from '../types';
+import { modeOf, workspaceOf } from '../workspace';
 import type { Session } from './auth';
+import { branding, getCompany } from './company';
 import { listEmployees } from './employees';
 import { can, ROLE_PERMISSIONS, visibleDepartments } from './permissions';
 import { getSettings } from './settings';
@@ -25,16 +27,16 @@ export function viewIntegration(r: IntegrationRow, ws: Workspace): IntegrationVi
   const age = latest ? (Date.now() - latest) / 60_000 : Infinity;
   return {
     provider: r.provider, status: r.status, account: r.account.name || r.account.phone || r.account.merchant || null, lastSync: r.last_sync_at, lastEvent: r.last_event_at,
-    freshness: !latest ? 'none' : r.status === 'connected' && (ws === 'demo' || age <= STALE_MIN[r.provider]) ? 'live' : 'stale', error: r.last_error, errorAt: r.last_error_at,
+    freshness: !latest ? 'none' : r.status === 'connected' && (modeOf(ws) === 'demo' || age <= STALE_MIN[r.provider]) ? 'live' : 'stale', error: r.last_error, errorAt: r.last_error_at,
   };
 }
 export const integrationRows = (ws: Workspace) => q<IntegrationRow>('select * from hq.integrations where workspace = $1 order by provider', [ws]);
 
 export async function stateView(s: Session) {
   const ws = s.workspace, p = periodFor('daily', new Date());
-  const [employees, rows, cur, prev, tasks, bl, meeting] = await Promise.all([
+  const [employees, rows, cur, prev, tasks, bl, company, meeting] = await Promise.all([
     listEmployees(ws), integrationRows(ws), metrics(ws, p.from, p.to), baseline(ws, p.prevFrom, p.prevTo),
-    can(s.role, 'tasks.read') ? listTasks(ws, visibleDepartments(s.role), 60) : [], backlog(ws),
+    can(s.role, 'tasks.read') ? listTasks(ws, visibleDepartments(s.role), 60) : [], backlog(ws), getCompany(s.companyId),
     one<{ id: string; kind: string; report_id: string | null; started_at: string; started_by: string | null }>(`select id, kind, report_id, started_at, started_by from hq.meetings where workspace = $1 and status = 'running' order by started_at desc limit 1`, [ws]),
   ]);
   const integrations = rows.map((r) => viewIntegration(r, ws));
@@ -50,7 +52,7 @@ export async function stateView(s: Session) {
     return { ...e, ...(can(s.role, 'tasks.read') ? {} : { currentTask: null }), ...(hidden ? { activity: null, stateReason: e.stateReason === e.activity!.text ? 'At work' : e.stateReason } : {}) };
   });
   return {
-    user: { name: s.name, email: s.email, role: s.role }, workspace: ws, now: new Date().toISOString(), aiReady: aiReady(), employees: names, integrations, meeting,
+    user: { name: s.name, email: s.email, role: s.role }, company: branding(company), workspace: modeOf(ws), now: new Date().toISOString(), aiReady: aiReady(), employees: names, integrations, meeting,
     stats: {
       orders: stat(can(s.role, 'orders.read'), 'salla', cur.orders.total, prev.orders.total),
       messages: stat(can(s.role, 'whatsapp.read'), 'whatsapp', cur.whatsapp.incoming, prev.whatsapp.incoming),
@@ -100,14 +102,14 @@ const orderOut = (o: OrderRow, pii: boolean, late: Map<string, number>, soon: nu
   durationSeconds: o.stage === 'completed' && o.started_at && o.completed_at ? Math.max(0, (Date.parse(o.completed_at) - Date.parse(o.started_at)) / 1000) : null,
 });
 const iso = (o: OrderRow): OrderRow => ({ ...o, ...Object.fromEntries((['created_at', 'status_since', 'started_at', 'completed_at', 'due_at'] as const).map((k) => [k, o[k] && new Date(o[k]!).toISOString()])) });
-const orderPeople = () => q<{ id: string; name: string; role: Role }>(`select id, name, role from hq.users where active and role = any(string_to_array($1, ',')) order by name`, [(Object.keys(ROLE_PERMISSIONS) as Role[]).filter((r) => can(r, 'orders.write')).join(',')]);
+const orderPeople = (company: string) => q<{ id: string; name: string; role: Role }>(`select id, name, role from hq.users where company_id = $2 and active and role = any(string_to_array($1, ',')) order by name`, [(Object.keys(ROLE_PERMISSIONS) as Role[]).filter((r) => can(r, 'orders.write')).join(','), company]);
 
 export async function orderView(s: Session, id: string) {
   const ws = s.workspace, set = await getSettings(ws), pii = can(s.role, 'orders.customers');
   const o = await one<OrderRow>(`select ${ORDER_COLS} from ${ORDER_FROM} where o.workspace = $1 and o.id = $2`, [ws, id]);
   if (!o) return null;
   const [notes, late, people, waiting] = await Promise.all([
-    q<{ author: string; body: string; at: string }>('select author, body, at from hq.order_notes where workspace = $1 and order_id = $2 order by at, id', [ws, id]), delayedOrders(ws, set), orderPeople(),
+    q<{ author: string; body: string; at: string }>('select author, body, at from hq.order_notes where workspace = $1 and order_id = $2 order by at, id', [ws, id]), delayedOrders(ws, set), orderPeople(s.companyId),
     q<{ id: string; number: number; question: string }>(`select id, number, approval->>'question' as question from hq.tasks where workspace = $1 and entity_type = 'order' and entity_id = $2 and status = 'needs_approval' order by created_at`, [ws, id]),
   ]);
   const write = can(s.role, 'orders.write');
@@ -129,7 +131,7 @@ async function salla(s: Session, sp: URLSearchParams) {
     q<{ id: string; name: string; price: number | null; currency: string; quantity: number | null; unlimited: boolean; status: string | null; url: string | null; image: string | null; sku: string | null }>(`select id, name, sku, price::float8 as price, currency, quantity, unlimited, status, url, image from hq.products where workspace = $1 order by name limit 300`, [ws]),
     q<OrderRow>(`select ${ORDER_COLS} from ${ORDER_FROM} where o.workspace = $1 and ($2::text is null or o.stage = $2) and ($3::text is null or o.reference ilike '%'||$3||'%' or o.customer_name ilike '%'||$3||'%' or w.assignee ilike '%'||$3||'%') order by o.created_at desc limit 80`, [ws, stage, pii ? search : search?.replace(/\D/g, '') || null]),
     q<OrderRow>(`select ${ORDER_COLS} from ${ORDER_FROM} where o.workspace = $1 and o.stage in ('new','in_progress') order by w.due_at nulls last, o.status_since limit 300`, [ws]),
-    delayedOrders(ws, set), pendingPayments(ws, set), orderPeople(),
+    delayedOrders(ws, set), pendingPayments(ws, set), orderPeople(s.companyId),
     q<{ assignee_user: string | null; n: number; seconds: number | null }>(`select w.assignee_user, count(*)::int as n, avg(extract(epoch from o.completed_at - o.started_at))::float8 as seconds from ${ORDER_FROM} where o.workspace = $1 and o.stage = 'completed' and o.completed_at > now() - interval '30 days' group by 1`, [ws]),
     coverage(ws),
   ]);
@@ -187,7 +189,7 @@ async function whatsapp(s: Session, sp: URLSearchParams) {
          and ($3::text is null or c.customer_name ilike '%'||$3||'%' or c.username ilike '%'||$3||'%' or c.customer_phone like '%'||nullif(regexp_replace($3, '\\D', '', 'g'), '')||'%' or exists (select 1 from hq.messages m where m.workspace = c.workspace and m.conversation_id = c.id and m.body ilike '%'||$3||'%'))
        order by c.waiting_since is null, c.waiting_since, greatest(c.last_in_at, c.last_out_at) desc limit $4::int`, [ws, set.replyMinutes, search, limit + 1, s.name]),
   ]);
-  const people = await q<{ name: string }>(`select name from hq.users where active and role in ('owner','manager','support') order by name`);
+  const people = await q<{ name: string }>(`select name from hq.users where company_id = $1 and active and role in ('owner','manager','support') order by name`, [s.companyId]);
   // Weeks and months before the first message we hold are left out: nothing is known about them.
   const first = c!.first ? new Date(c!.first) : now, fill = (rows: Activity[], keys: string[]) => keys.map((key) => rows.find((x) => x.key === key) ?? { key, incoming: 0, outgoing: 0, conversations: 0, started: 0 });
   const trend = {
@@ -229,7 +231,7 @@ async function social(s: Session) {
     compare: cmp, videos: ranked, best: [...ranked].sort((a, b) => b.views - a.views).slice(0, 5), worst: videos.length >= 10 ? [...ranked].filter((v) => Date.now() - new Date(v.created_at).getTime() > 3 * DAY).sort((a, b) => a.views - b.views).slice(0, 5) : [],
     totals, engagement: totals.views ? (totals.likes + totals.comments + totals.shares) / totals.views : null, median: mid,
     followers: snap[snap.length - 1]?.followers ?? null, trend: snap.slice(1).map((d, i) => ({ day: d.day, views: d.views !== null && snap[i].views !== null ? Math.max(0, d.views - snap[i].views!) : null, followers: d.followers })),
-    ideas: contentIdeas(ranked, mid), missingScopes: row?.connected_at && ws === 'live' ? missingScopes(row.scopes) : [],
+    ideas: contentIdeas(ranked, mid), missingScopes: row?.connected_at && modeOf(ws) === 'live' ? missingScopes(row.scopes) : [],
   };
 }
 /** Observations over the account's own videos. Each one states the numbers it rests on. */
@@ -294,21 +296,22 @@ async function it(s: Session) {
 
 export async function settingsView(s: Session, origin: string) {
   const ws = s.workspace;
-  const [rows, set, users, emps, audit, ai] = await Promise.all([
-    integrationRows(ws), getSettings(ws), q('select id, email, name, role, active, created_at from hq.users order by created_at'), q('select id, name, role, user_id from hq.employees where workspace = $1', [ws]),
+  const [rows, set, users, emps, audit, ai, company] = await Promise.all([
+    integrationRows(ws), getSettings(ws), q('select id, email, name, role, active, created_at from hq.users where company_id = $1 order by created_at', [s.companyId]), q('select id, name, role, user_id from hq.employees where workspace = $1', [ws]),
     q('select actor, action, target, at from hq.audit_log where workspace = $1 order by at desc limit 60', [ws]),
-    one<{ value: AiHealth }>(`select value from hq.settings where workspace = 'live' and key = 'ai'`),
+    one<{ value: AiHealth }>(`select value from hq.settings where workspace = $1 and key = 'ai'`, [workspaceOf(s.companyId, 'live')]), getCompany(s.companyId),
   ]);
   const held = await q<{ key: string; value: { name: string; waiting?: { id: string; name: string } } }>(`select key, value from hq.settings where workspace = $1 and key like 'holder:%'`, [ws]);
   return {
-    settings: set, users, employees: emps, audit, aiReady: aiReady(), aiHealth: ai?.value ?? null, origin,
+    settings: set, users, employees: emps, audit, aiReady: aiReady(), aiHealth: ai?.value ?? null, origin, company: { ...branding(company), nameAr: company.name_ar, about: company.about },
+    addresses: { salla: origin + hookPath(ws, 'salla'), whatsapp: origin + hookPath(ws, 'whatsapp') },
     integrations: rows.map((r) => {
       const c = credentials(r), h = held.find((x) => x.key === `holder:${r.provider}`)?.value;
       return {
         previous: h?.waiting ? { from: h.name, to: h.waiting.name, id: h.waiting.id } : null,
-        ...viewIntegration(r, ws), webhooks: r.account.webhooks ?? null, phoneApp: r.account.phoneApp ?? null, partner: !!c.deliveryKey, importAsked: r.account.importAsked ?? null, importProgress: r.account.importProgress ?? null, historyDone: r.provider === 'salla' ? (r.cursor as { backfillDone?: boolean }).backfillDone ?? false : null, missing: ws === 'live' ? missingCredentials(r) : [], scopes: r.scopes, missingScopes: r.provider === 'tiktok' && r.connected_at && ws === 'live' ? missingScopes(r.scopes) : [], tokenExpires: r.token_expires_at,
+        ...viewIntegration(r, ws), webhooks: r.account.webhooks ?? null, phoneApp: r.account.phoneApp ?? null, partner: !!c.deliveryKey, importAsked: r.account.importAsked ?? null, importProgress: r.account.importProgress ?? null, historyDone: r.provider === 'salla' ? (r.cursor as { backfillDone?: boolean }).backfillDone ?? false : null, missing: modeOf(ws) === 'live' ? missingCredentials(r) : [], scopes: r.scopes, missingScopes: r.provider === 'tiktok' && r.connected_at && modeOf(ws) === 'live' ? missingScopes(r.scopes) : [], tokenExpires: r.token_expires_at,
         // Secrets are write-only: the browser learns whether one is set, never its value.
-        fields: CREDENTIAL_FIELDS[r.provider].map((f) => ({ key: f.key, label: f.label, hint: f.hint, secret: f.secret, set: !!c[f.key], fromEnv: !!process.env[f.env]?.trim(), env: f.env, value: f.secret ? null : c[f.key] ?? null })),
+        fields: CREDENTIAL_FIELDS[r.provider].map((f) => ({ key: f.key, label: f.label, hint: f.hint, secret: f.secret, set: !!c[f.key], fromEnv: !!fromServer(r, f.env), env: f.env, value: f.secret ? null : c[f.key] ?? null })),
       };
     }),
   };

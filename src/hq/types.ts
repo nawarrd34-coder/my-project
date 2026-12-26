@@ -1,4 +1,4 @@
-export type Workspace = 'live' | 'demo';
+export type { Mode, Workspace } from './workspace';
 export type Provider = 'salla' | 'whatsapp' | 'tiktok';
 export const PROVIDERS: Provider[] = ['salla', 'whatsapp', 'tiktok'];
 

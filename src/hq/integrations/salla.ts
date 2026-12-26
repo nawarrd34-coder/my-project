@@ -2,6 +2,7 @@ import { lease, one, q, release } from '../db/client';
 import { audit, publish } from '../core/events';
 import { getSettings } from '../core/settings';
 import { STAGES, type OrderStage, type Workspace } from '../types';
+import { modeOf } from '../workspace';
 import { ApiError, apiFetch } from './http';
 import { assertClaimed, claim, credentials, disconnect, holder, getIntegration, markConnected, markError, markSynced, readTokens, saveCursor, saveTokens } from './store';
 
@@ -355,9 +356,9 @@ async function refreshProduct(ws: Workspace, id: string) {
 
 /** The only write to the store. Reached exclusively through an approved task. */
 export async function updateOrderStatus(ws: Workspace, id: string, slug: string): Promise<string> {
-  if (ws === 'demo') {
+  if (modeOf(ws) === 'demo') {
     const s = SALLA_STATUSES[slug], stage = stageFor(slug);
-    await q(`update hq.orders set status_slug = $3, status_name = $4, stage = $5, status_since = now(), started_at = case when $5 = 'in_progress' then coalesce(started_at, now()) else started_at end, completed_at = case when $5 = 'completed' then now() end where workspace = 'demo' and id = $2 and $1 = 'demo'`, [ws, id, slug, s?.name ?? slug, stage]);
+    await q(`update hq.orders set status_slug = $3, status_name = $4, stage = $5, status_since = now(), started_at = case when $5 = 'in_progress' then coalesce(started_at, now()) else started_at end, completed_at = case when $5 = 'completed' then now() end where workspace = $1 and id = $2`, [ws, id, slug, s?.name ?? slug, stage]);
     await publish(ws, 'orders');
     return 'Demo order updated. Nothing was sent to Salla.';
   }
@@ -381,7 +382,7 @@ export async function handleSallaEvent(ws: Workspace, p: Json): Promise<void> {
     row = await getIntegration(ws, 'salla');
   }
   const known = row.account.merchant;
-  const mine = known ?? (ws === 'live' ? (await holder(ws, 'salla'))?.waiting?.id : undefined);
+  const mine = known ?? (modeOf(ws) === 'live' ? (await holder(ws, 'salla'))?.waiting?.id : undefined);
   if (mine && merchant && mine !== merchant) { // another store that installed the same app
     if (event === 'app.store.authorize') await audit(ws, 'Salla', 'integration.other_store', merchant);
     return;
@@ -396,22 +397,22 @@ export async function handleSallaEvent(ws: Workspace, p: Json): Promise<void> {
     return;
   }
   if (event === 'app.uninstalled') { if (mine) await disconnect(ws, 'salla'); return; }
-  if (ws === 'live' && !(known && row.tokens_enc)) return; // not connected: the first synchronisation reads everything
+  if (modeOf(ws) === 'live' && !(known && row.tokens_enc)) return; // not connected: the first synchronisation reads everything
   if (event.startsWith('order.')) {
     const nested = obj(data.order), id = str(nested.id) ?? str(data.id), at = sallaDate(p.created_at);
     if (event === 'order.deleted') { if (id) await q('delete from hq.orders where workspace = $1 and id = $2', [ws, id]); await publish(ws, 'orders'); return; }
     const full = parseOrder(Object.keys(nested).length ? nested : data);
     // A late or repeated delivery, or one with only part of the order: ask the store how the order is now.
     const stale = !at || Date.now() - at.getTime() > 2 * 60_000;
-    if (ws === 'live' && id && (stale || !full?.items.length)) await refreshOrder(ws, id);
+    if (modeOf(ws) === 'live' && id && (stale || !full?.items.length)) await refreshOrder(ws, id);
     else if (full) await upsertOrder(ws, full, undefined, event === 'order.created' ? full.createdAt : at ?? new Date(), new Date(Math.min(Date.now(), (at?.getTime() ?? Infinity) + 999))); // event times have no milliseconds, and are never later than now
-    if (ws === 'live' && id && full && !stale) await refreshOrder(ws, id).catch(() => {}); // the event leaves out the payment and the notes; the next synchronisation asks again
-    if (ws === 'live' && id) await readHistory(ws, id).catch(() => {});
+    if (modeOf(ws) === 'live' && id && full && !stale) await refreshOrder(ws, id).catch(() => {}); // the event leaves out the payment and the notes; the next synchronisation asks again
+    if (modeOf(ws) === 'live' && id) await readHistory(ws, id).catch(() => {});
     await publish(ws, 'orders');
   } else if (event.startsWith('product.')) {
     const id = str(data.id);
     if (event === 'product.deleted') await q('delete from hq.products where workspace = $1 and id = $2', [ws, id]);
-    else if (ws === 'live' && id) await refreshProduct(ws, id); // most product events carry one changed field, not the product
+    else if (modeOf(ws) === 'live' && id) await refreshProduct(ws, id); // most product events carry one changed field, not the product
     else { const x = parseProduct(data); if (x) await upsertProduct(ws, x); }
     await publish(ws, 'products');
   }

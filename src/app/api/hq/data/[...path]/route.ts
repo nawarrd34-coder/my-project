@@ -1,4 +1,4 @@
-import { errorResponse, HttpError, requireSession } from '@/hq/core/auth';
+import { errorResponse, HttpError, withSession } from '@/hq/core/auth';
 import { rosterById } from '@/hq/core/roster';
 import { can, visibleDepartments } from '@/hq/core/permissions';
 import { getTask, taskEvents, TaskError } from '@/hq/core/tasks';
@@ -6,9 +6,9 @@ import { boardView, conversationView, DEPT_VIEWS, orderView, settingsView } from
 import { one, q } from '@/hq/db/client';
 
 export async function GET(req: Request, ctx: { params: Promise<{ path: string[] }> }) {
-  try {
+  return withSession(null, async (s) => {
     const { path } = await ctx.params, [kind, id] = path.map(decodeURIComponent), url = new URL(req.url);
-    const s = await requireSession(), ws = s.workspace;
+    const ws = s.workspace;
     const need = (p: Parameters<typeof can>[1]) => { if (!can(s.role, p)) throw new HttpError(403, 'Your role does not have access to this office.'); };
     switch (kind) {
       case 'dept': {
@@ -59,5 +59,5 @@ export async function GET(req: Request, ctx: { params: Promise<{ path: string[] 
       }
       default: throw new HttpError(404, 'Not found.');
     }
-  } catch (e) { return e instanceof TaskError ? Response.json({ error: e.message }, { status: 404 }) : errorResponse(e); }
+  }, (e) => (e instanceof TaskError ? Response.json({ error: e.message }, { status: 404 }) : errorResponse(e)));
 }

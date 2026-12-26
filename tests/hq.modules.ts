@@ -2,8 +2,10 @@
 export * as actions from '../src/hq/core/actions';
 export * as assistant from '../src/hq/agents/assistant';
 export * as auth from '../src/hq/core/auth';
+export * as company from '../src/hq/core/company';
 export * as crypto from '../src/hq/core/crypto';
 export * as db from '../src/hq/db/client';
+export * as deliveries from '../src/hq/integrations/deliveries';
 export * as demo from '../src/hq/core/demo';
 export * as employees from '../src/hq/core/employees';
 export * as metrics from '../src/hq/reports/metrics';
@@ -21,3 +23,4 @@ export * as views from '../src/hq/core/views';
 export * as webhooks from '../src/hq/integrations/webhooks';
 export * as whatsapp from '../src/hq/integrations/whatsapp';
 export * as world from '../src/hq/scene/world';
+export * as workspace from '../src/hq/workspace';

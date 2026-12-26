@@ -5,7 +5,7 @@ import { can as roleCan } from '../core/permissions';
 import type { HqScene } from '../scene/HqScene';
 import { ROOMS, type Region } from '../scene/world';
 import type { RoomId } from '../types';
-import { ago, compact, date, getJson, HqContext, num, pct, time, useHq as useCtx, type Hq, type HqState, type Toast } from './client';
+import { ago, compact, date, getJson, HqContext, markOf, num, pct, time, useHq as useCtx, type Hq, type HqState, type Toast } from './client';
 import { Btn, Delta, Icon, Tag, type IconName } from './kit';
 import { MeetingsView, ReportsView } from './meetings';
 import { CentralOffice, CreativeOffice, FinanceOffice, ItOffice, SocialOffice } from './offices';
@@ -76,7 +76,7 @@ export function HqApp({ initial }: { initial: HqState }) {
 
   useEffect(() => { const n = search.get('notice'); if (n) { toast('info', n); window.history.replaceState(null, '', '/hq/settings'); } }, [search, toast]);
   useEffect(() => { const k = (e: KeyboardEvent) => { if (e.key === 'Escape' && !/INPUT|TEXTAREA|SELECT/.test((e.target as HTMLElement).tagName) && path.length) go(path.length > 1 ? path[0] : ''); }; addEventListener('keydown', k); return () => removeEventListener('keydown', k); }, [path, go]);
-  useEffect(() => { document.title = `${view?.title ?? 'Headquarters'} | YouthStudio`; }, [view]);
+  useEffect(() => { document.title = `${view?.title ?? 'Headquarters'} | ${state.company.name}`; }, [view, state.company.name]);
 
   const hq: Hq = { state, live, path, query: search as never as URLSearchParams, go, act, toast, on, refresh, can: (p) => roleCan(state.user.role, p) };
   // Panels show times relative to now, which the server cannot know for this moment.
@@ -94,14 +94,14 @@ export function HqApp({ initial }: { initial: HqState }) {
   useEffect(() => { panel.current?.focus({ preventScroll: true }); panel.current?.querySelector('.hq-body')?.scrollTo(0, 0); }, [pathname, entering]);
   return (
     <HqContext.Provider value={hq}>
-      <div className={`hq ${view ? entering ? 'is-entering' : view.wide ? 'has-wide' : `has-side ${view.office ? 'has-office' : ''}` : 'is-home'}`} dir="ltr" lang="en">
+      <div className={`hq ${view ? entering ? 'is-entering' : view.wide ? 'has-wide' : `has-side ${view.office ? 'has-office' : ''}` : 'is-home'}`} dir="ltr" lang="en" data-accent={state.company.accent}>
         <Office view={view?.room ?? null} wide={!!view?.wide} office={!!view?.office} entering={entering} />
         {entering && view && <Sign view={view} />}
         <nav className="hq-nav" aria-label="Headquarters">
           {NAV.map(([id, label, icon]) => { const n = id === 'tasks' ? state.counts.approvals || state.counts.open : 0; return <button key={id} type="button" aria-current={(path[0] ?? '') === id ? 'page' : undefined} onClick={() => go(id)}><Icon n={icon} s={25} /><span>{label}</span>{n > 0 && <em aria-label={state.counts.approvals ? `${n} waiting for approval` : `${n} open`} className={state.counts.approvals ? '' : 'calm'}>{n > 99 ? '99+' : n}</em>}</button>; })}
         </nav>
         {/* eslint-disable-next-line @next/next/no-img-element */}
-        <button type="button" className="hq-logo" onClick={() => go('')} aria-label="YouthStudio, home"><img src="/brand/youth-studio-mark.png" alt="" /></button>
+        <button type="button" className="hq-logo" onClick={() => go('')} aria-label={`${state.company.name}, home`}><img src={markOf(state)} alt="" /></button>
         <Top lost={lost} />
         {state.workspace === 'demo' && <DemoBar key={pathname} />}
         {!view && <><QuickStats />{mounted && <Pending />}</>}

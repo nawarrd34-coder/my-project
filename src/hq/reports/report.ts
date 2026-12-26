@@ -2,6 +2,7 @@ import { one, q } from '../db/client';
 import { audit, publish } from '../core/events';
 import { lastComplete, periodFor, type Period } from '../core/time';
 import type { MeetingKind, Provider, Workspace } from '../types';
+import { modeOf } from '../workspace';
 import { narrate } from './ai';
 import { backlog, baseline, metrics, type Backlog, type Metrics } from './metrics';
 
@@ -123,7 +124,7 @@ const PATIENCE = 6 * 3600_000;
  */
 export async function dueReports(ws: Workspace, at = new Date()) {
   const sources = await q<Source>('select provider, status, last_sync_at, last_event_at, cursor from hq.integrations where workspace = $1', [ws]);
-  const loading = sources.some((i) => i.provider === 'salla' && i.status === 'connected' && ws === 'live' && !i.cursor?.backfillDone);
+  const loading = sources.some((i) => i.provider === 'salla' && i.status === 'connected' && modeOf(ws) === 'live' && !i.cursor?.backfillDone);
   for (const kind of ['daily', 'weekly', 'monthly'] as const) {
     const p = lastComplete(kind, at);
     if (at.getTime() - p.to.getTime() < PATIENCE && (loading || sources.some((i) => behind(i, p.to)))) continue;

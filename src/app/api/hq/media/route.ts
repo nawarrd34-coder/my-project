@@ -1,5 +1,6 @@
-import { errorResponse, HttpError, requireSession } from '@/hq/core/auth';
-import { one } from '@/hq/db/client';
+import { errorResponse, HttpError, withSession } from '@/hq/core/auth';
+import { modeOf } from '@/hq/workspace';
+import { asCompany, one } from '@/hq/db/client';
 import { ApiError } from '@/hq/integrations/http';
 import { streamMedia } from '@/hq/integrations/whatsapp';
 
@@ -11,8 +12,8 @@ const CHUNK = 1024 * 1024;
 
 /** A file from a WhatsApp conversation: `?id=<message id>`. */
 export async function GET(req: Request) {
-  try {
-    const s = await requireSession('whatsapp.read'), id = new URL(req.url).searchParams.get('id') ?? '';
+  return withSession('whatsapp.read', async (s) => {
+    const id = new URL(req.url).searchParams.get('id') ?? '';
     const m = await one<{ media_id: string; mime: string | null; filename: string | null; state: string; size: number | null; error: string | null }>(
       'select media_id, mime, filename, state, size, error from hq.media where workspace = $1 and message_id = $2', [s.workspace, id]);
     if (!m) throw new HttpError(404, 'There is no such file.');
@@ -23,7 +24,7 @@ export async function GET(req: Request) {
       'x-content-type-options': 'nosniff', 'content-security-policy': "default-src 'none'; sandbox", 'cache-control': 'private, max-age=3600',
     };
     if (m.state !== 'saved') { // still on its way into the database, or too large to keep
-      if (s.workspace === 'demo') throw new HttpError(404, 'Demo messages have no files.');
+      if (modeOf(s.workspace) === 'demo') throw new HttpError(404, 'Demo messages have no files.');
       const r = await streamMedia(s.workspace, m.media_id);
       if (!r.ok || !r.body) throw new HttpError(410, 'WhatsApp no longer has this file.');
       return new Response(r.body, { headers });
@@ -37,12 +38,12 @@ export async function GET(req: Request) {
     const body = new ReadableStream<Uint8Array>({
       async pull(c) {
         const n = Math.min(CHUNK, to - at + 1);
-        const r = await one<{ part: Uint8Array }>('select substring(bytes from $3::int for $4::int) as part from hq.media where workspace = $1 and message_id = $2', [s.workspace, id, at + 1, n]);
+        const r = await asCompany(s.companyId, () => one<{ part: Uint8Array }>('select substring(bytes from $3::int for $4::int) as part from hq.media where workspace = $1 and message_id = $2', [s.workspace, id, at + 1, n]));
         if (!r) { c.error(new Error('gone')); return; }
         c.enqueue(new Uint8Array(r.part)); at += n;
         if (at > to) c.close();
       },
     });
     return new Response(body, { status: range ? 206 : 200, headers: { ...headers, 'accept-ranges': 'bytes', 'content-length': String(to - from + 1), ...(range ? { 'content-range': `bytes ${from}-${to}/${size}` } : {}) } });
-  } catch (e) { return e instanceof ApiError ? Response.json({ error: 'WhatsApp no longer gives access to this file.' }, { status: 410 }) : errorResponse(e); }
+  }, (e) => (e instanceof ApiError ? Response.json({ error: 'WhatsApp no longer gives access to this file.' }, { status: 410 }) : errorResponse(e)));
 }
