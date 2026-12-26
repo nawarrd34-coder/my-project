@@ -26,6 +26,10 @@ The whole headquarters, without hosting, without a payment card and without anyt
 
 ## On your own computer
 
+**On Windows, the short way:** double-click `start-hq.cmd`, from the project folder or from the folder that holds the downloaded ZIP file. It extracts the project to `C:\youthstudio`, asks before it installs Node.js, starts the headquarters and opens it in the browser. Windows may warn about it, because the file has no paid publisher's certificate. It was checked in a Windows emulator, not yet on a real Windows computer.
+
+**Step by step, on Windows or a Mac:**
+
 1. Install the **LTS** version of [Node.js](https://nodejs.org), with the choices it proposes.
 2. Download [the project as a ZIP file](https://github.com/nawarrd34-coder/my-project/archive/refs/heads/claude/eager-ritchie-riuc5t.zip) and unpack it: on Windows right-click it, choose **Extract All** and enter `C:\youthstudio`; on a Mac double-click it.
 3. Open the unpacked folder, the one that contains `package.json`, in a terminal:
