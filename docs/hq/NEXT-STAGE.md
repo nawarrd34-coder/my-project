@@ -32,7 +32,7 @@ Checked against the official pages of Salla, Vercel, Supabase, Meta and TikTok o
 ### Account
 
 1. Register as a **Developer** at [portal.salla.partners](https://portal.salla.partners). This is a separate account from your store.
-2. Open **Settings > ID Verification**, upload the document it asks for and request verification. Salla answers by email.
+2. Open **Settings > ID Verification**, fill in your identity details, upload the documents it asks for, fill in the payment account and request verification. Salla answers by email, and a verified label then appears on the settings page.
 
 ### Demo store
 
@@ -41,7 +41,7 @@ Checked against the official pages of Salla, Vercel, Supabase, Meta and TikTok o
 
 ### App
 
-5. **My Apps > Create App > Private App**, category **General App**. Name it `YouthStudio HQ Test`. It needs a square icon of at least 250 × 250 pixels, a name in Arabic and English, a description of up to 50 characters, a website and a support email.
+5. **My Apps > Create App > Private App**, category **General App**. Name it `YouthStudio HQ Test`. It needs a square icon of at least 250 × 250 pixels, a name in Arabic and English, a description of up to 50 characters (for example `Internal order dashboard for YouthStudio`), a website and a support email. Creating the app is enough: never press **Start Publishing your App**.
 6. Set these on the app's page, once the test site has its address:
 
 | Section | Value |
