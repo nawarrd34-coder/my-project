@@ -1,6 +1,7 @@
 import { one, q } from '../db/client';
 import type { Approval, Department, Priority, Task, TaskStatus, Workspace } from '../types';
 import { publish } from './events';
+import { announce } from './notifications';
 import { DEPARTMENT_LEAD, rosterById } from './roster';
 
 const COLS = `id, number, title, description, department, assignee, priority, status, source, rule, entity_type, entity_id, approval,
@@ -28,6 +29,7 @@ export async function createTask(ws: Workspace, t: NewTask): Promise<Task | null
   let out: Task = row;
   if (assignee) out = await setStatus(ws, row.id, 'assigned', 'operations', { assignee, note: `Assigned to ${rosterById[assignee]?.name ?? assignee}` });
   if (t.approval) out = await setStatus(ws, row.id, 'needs_approval', t.actor, { note: t.approval.question });
+  else await announce(ws, out);
   await publish(ws, 'tasks', 'employees');
   return out;
 }
@@ -67,6 +69,7 @@ export async function setStatus(
     [ws, id, to, o.assignee ?? null, o.evidence ?? null, o.approval !== undefined, o.approval ? JSON.stringify(o.approval) : null, !!o.releaseKey, cur.status]);
   if (!row) throw new TaskError('Someone else just changed this task. Reload and try again.');
   await log(id, actor, o.assignee && o.assignee !== cur.assignee ? 'assigned' : to === cur.status ? 'note' : to, cur.status, to, o.note ?? o.evidence);
+  if (to === 'needs_approval' && cur.status !== to) await announce(ws, row);
   await publish(ws, 'tasks', 'employees');
   return row;
 }

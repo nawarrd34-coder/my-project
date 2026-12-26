@@ -1,6 +1,6 @@
 import { Application, Assets, Container, Graphics, Rectangle, RenderTexture, Sprite, Spritesheet, Texture, TilingSprite, type Ticker } from 'pixi.js';
 import type { EmployeeState, Provider, RoomId } from '../types';
-import { chatsBetween, clampCamera, DESK, overviewCamera, pathBetween, ROOMS, roomAt, roomById, roomCamera, SMALL_TALK, spotFor, WORLD, type Camera, type Point, type Region, type Spot } from './world';
+import { chatsBetween, clampCamera, DESK, overviewCamera, smallest, pathBetween, ROOMS, roomAt, roomById, roomCamera, SMALL_TALK, spotFor, WORLD, type Camera, type Point, type Region, type Spot } from './world';
 
 export interface SceneEmployee { id: string; state: EmployeeState; activity?: { kind: string } | null }
 export interface SceneData { employees: SceneEmployee[]; providers: Partial<Record<Provider, 'live' | 'stale' | 'none' | 'error'>>; meeting: boolean }
@@ -82,6 +82,7 @@ export class HqScene {
     const tex = Object.fromEntries(Object.keys(files).map((k, i) => [k, rest[i] as Texture]));
     this.build(tex);
     this.input();
+    this.app.ticker.maxFPS = 60;
     this.app.ticker.add(this.tick);
     this.ready = true;
     this.layout();
@@ -160,6 +161,8 @@ export class HqScene {
     this.world.addChild(this.night, this.icons);
   }
   /** Lights off: the building goes dark and only the desks where someone is working, and a running meeting, stay lit. */
+  /** Nothing is drawn while the building is not on screen, which saves a phone's battery. */
+  setPaused(on: boolean) { if (this.ready) { if (on) this.app.ticker.stop(); else this.app.ticker.start(); } }
   setDark(on: boolean) { this.dark = on; if (this.ready && this.reduced) this.night.alpha = on ? 1 : 0; }
   private lightTick(dt: number) {
     const k = this.reduced ? 1 : Math.min(1, dt * 4);
@@ -258,7 +261,7 @@ export class HqScene {
     this.room = room; this.free = false; this.go();
   }
   zoomBy(k: number, at?: Point) {
-    const p = at ?? { x: this.region.left + this.region.width / 2, y: this.region.top + this.region.height / 2 }, min = overviewCamera(this.region).scale, c = this.target ?? this.cam;
+    const p = at ?? { x: this.region.left + this.region.width / 2, y: this.region.top + this.region.height / 2 }, min = smallest(this.region), c = this.target ?? this.cam;
     const scale = Math.min(3, Math.max(min, c.scale * k)), r = scale / c.scale;
     this.free = true; this.target = null; this.tween = 1;
     this.cam = clampCamera({ scale, x: p.x - (p.x - c.x) * r, y: p.y - (p.y - c.y) * r }, this.region);
@@ -304,25 +307,28 @@ export class HqScene {
 
   /* ---------- pointer ---------- */
   private input() {
-    const el = this.app.canvas, active = new Map<number, Point>(); let moved = 0, pinch = 0;
-    const on = <K extends keyof HTMLElementEventMap>(n: K, f: (e: HTMLElementEventMap[K]) => void, o?: AddEventListenerOptions) => { el.addEventListener(n, f as EventListener, o); this.cleanup.push(() => el.removeEventListener(n, f as EventListener)); };
-    const pos = (e: MouseEvent): Point => { const b = el.getBoundingClientRect(); return { x: e.clientX - b.left, y: e.clientY - b.top }; };
+    // Labels and people lie over the canvas. Listening on what holds both lets a finger that starts on one of them still move the building.
+    const canvas = this.app.canvas, el = this.host.parentElement ?? canvas, active = new Map<number, Point>(); let moved = 0, pinch = 0;
+    const on = <K extends keyof HTMLElementEventMap>(n: K, f: (e: HTMLElementEventMap[K]) => void, o?: AddEventListenerOptions) => { el.addEventListener(n, f as EventListener, o); this.cleanup.push(() => el.removeEventListener(n, f as EventListener, o)); };
+    const pos = (e: MouseEvent): Point => { const b = canvas.getBoundingClientRect(); return { x: e.clientX - b.left, y: e.clientY - b.top }; };
     const find = (p: Point) => roomAt((p.x - this.cam.x) / this.cam.scale, (p.y - this.cam.y) / this.cam.scale);
-    el.style.touchAction = 'none';
-    on('pointerdown', (e) => { active.set(e.pointerId, pos(e)); if (active.size === 1) moved = 0; el.setPointerCapture(e.pointerId); });
+    const hold = (id: number) => { if (el.isConnected && !el.hasPointerCapture(id)) try { el.setPointerCapture(id); } catch { /* the finger is already gone */ } };
+    on('pointerdown', (e) => { if ((e.target as Element).closest('.hq-zoom')) return; active.set(e.pointerId, pos(e)); if (active.size === 1) moved = 0; pinch = 0; });
     on('pointermove', (e) => {
       const p = pos(e), was = active.get(e.pointerId);
-      if (!was) { const r = find(p); el.style.cursor = r && r.id !== this.room ? 'pointer' : 'grab'; this.cb.onHover(r?.id ?? null); return; }
+      if (!was) { if (e.target !== canvas) return; const r = find(p); canvas.style.cursor = r && r.id !== this.room ? 'pointer' : 'grab'; this.cb.onHover(r?.id ?? null); return; }
       active.set(e.pointerId, p);
       if (active.size === 2) {
         const [a, b] = [...active.values()], d = Math.hypot(a.x - b.x, a.y - b.y);
         if (pinch) this.zoomBy(d / pinch, { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 });
+        for (const id of active.keys()) hold(id);
         pinch = d; moved = 99; return;
       }
       moved += Math.abs(p.x - was.x) + Math.abs(p.y - was.y);
-      if (moved > 6) { this.free = true; this.target = null; this.cam = clampCamera({ ...this.cam, x: this.cam.x + p.x - was.x, y: this.cam.y + p.y - was.y }, this.region); el.style.cursor = 'grabbing'; }
+      // Once it is a drag the press no longer belongs to the button it started on.
+      if (moved > (e.pointerType === 'mouse' ? 6 : 10)) { hold(e.pointerId); this.free = true; this.target = null; this.cam = clampCamera({ ...this.cam, x: this.cam.x + p.x - was.x, y: this.cam.y + p.y - was.y }, this.region); canvas.style.cursor = 'grabbing'; }
     });
-    const up = (e: PointerEvent) => { const p = active.get(e.pointerId); active.delete(e.pointerId); pinch = 0; if (e.type === 'pointerup' && p && moved <= 6) { const r = find(p); if (r) this.cb.onRoom(r.id); } };
+    const up = (e: PointerEvent) => { const p = active.get(e.pointerId); active.delete(e.pointerId); pinch = 0; if (e.type === 'pointerup' && e.target === canvas && p && moved <= (e.pointerType === 'mouse' ? 6 : 10)) { const r = find(p); if (r) this.cb.onRoom(r.id); } };
     on('pointerup', up); on('pointercancel', up); on('pointerleave', () => this.cb.onHover(null));
     on('wheel', (e) => { e.preventDefault(); this.zoomBy(Math.exp(-e.deltaY * 0.0015), pos(e)); }, { passive: false });
   }

@@ -1,5 +1,5 @@
 'use client';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { ROSTER, rosterById } from '../core/roster';
 import type { Priority, Task, TaskStatus } from '../types';
 import { ago, stamp, useHq, useLive } from './client';
@@ -19,6 +19,7 @@ export function TaskRow({ t }: { t: Task }) {
 export function TasksView() {
   const { query, path, go, state, act, toast } = useHq(), { data, error } = useLive<BoardData>('tasks', ['tasks']);
   const [view, setView] = useState<'waiting' | 'board' | 'done'>(query.get('view') === 'waiting' ? 'waiting' : 'board'), [adding, setAdding] = useState(false);
+  const asked = query.get('view'); useEffect(() => { if (asked === 'waiting') setView('waiting'); }, [asked]);
   const rule = query.get('rule'), dept = query.get('dept') ?? '', who = query.get('who') ?? '';
   if (path[1]) return <TaskDetail id={path[1]} />;
   if (!data) return error ? <Empty>{error}</Empty> : <div className="hq-skeleton"><i /><i /><i /></div>;

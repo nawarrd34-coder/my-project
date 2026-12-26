@@ -6,6 +6,8 @@ export * as company from '../src/hq/core/company';
 export * as crypto from '../src/hq/core/crypto';
 export * as db from '../src/hq/db/client';
 export * as deliveries from '../src/hq/integrations/deliveries';
+export * as notifications from '../src/hq/core/notifications';
+export * as overview from '../src/hq/core/overview';
 export * as demo from '../src/hq/core/demo';
 export * as employees from '../src/hq/core/employees';
 export * as metrics from '../src/hq/reports/metrics';

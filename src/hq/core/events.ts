@@ -1,7 +1,7 @@
 import { q } from '../db/client';
 import type { Workspace } from '../types';
 
-export type Topic = 'orders' | 'products' | 'whatsapp' | 'social' | 'tasks' | 'integrations' | 'employees' | 'meetings' | 'finance' | 'it' | 'settings';
+export type Topic = 'orders' | 'products' | 'whatsapp' | 'social' | 'tasks' | 'integrations' | 'employees' | 'meetings' | 'finance' | 'it' | 'settings' | 'notifications';
 
 /** Outbox row read by /api/hq/stream. Works through any connection pooler, unlike LISTEN/NOTIFY. */
 export const publish = (ws: Workspace, ...topics: Topic[]) =>

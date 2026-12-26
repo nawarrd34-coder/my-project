@@ -32,8 +32,8 @@ export async function getJson<T>(url: string, signal?: AbortSignal): Promise<T> 
 }
 
 /** Loads /api/hq/data/<path> and reloads it whenever one of the topics changes on the server. */
-export function useLive<T>(path: string | null, topics: string[]) {
-  const { on } = useHq(), [data, setData] = useState<T | null>(null), [error, setError] = useState<string | null>(null), [at, setAt] = useState<number>(0);
+export function useLive<T>(path: string | null, topics: string[], first: T | null = null) {
+  const { on } = useHq(), [data, setData] = useState<T | null>(first), [error, setError] = useState<string | null>(null), [at, setAt] = useState<number>(0);
   const key = topics.join(), base = path?.split('?')[0], last = useRef(base);
   const load = useCallback((signal?: AbortSignal) => {
     if (!path) return Promise.resolve();
@@ -43,11 +43,25 @@ export function useLive<T>(path: string | null, topics: string[]) {
     if (last.current !== base) { setData(null); last.current = base; }
     const c = new AbortController(); let t: ReturnType<typeof setTimeout> | undefined;
     void load(c.signal);
-    const off = on((changed) => { if (changed.some((x) => key.split(',').includes(x))) { clearTimeout(t); t = setTimeout(() => load(c.signal), 200); } });
+    const off = on((changed) => { if (changed.includes('*') || changed.some((x) => key.split(',').includes(x))) { clearTimeout(t); t = setTimeout(() => load(c.signal), 200); } });
     const every = setInterval(() => load(c.signal), 60_000); // waiting times keep moving even when nothing changes
     return () => { c.abort(); off(); clearTimeout(t); clearInterval(every); };
   }, [load, key, base, on]);
   return { data, error, at, reload: () => load() };
+}
+
+/** A phone, held either way. hq.css has the same condition. */
+export const PHONE = '(max-width: 759px), (max-height: 480px) and (pointer: coarse)';
+
+export const NOTIFY_KEY = 'hq-notify';
+/** Phones only show a notification through a service worker, so it is registered before the first one. */
+export const deviceNotifyReady = async () => { if ('serviceWorker' in navigator) await navigator.serviceWorker.register('/hq/sw.js'); };
+/** Shows a notification on this device, if its owner turned that on here. */
+export async function deviceNotify(title: string, body: string, to: string) {
+  if (!('Notification' in window) || Notification.permission !== 'granted' || localStorage.getItem(NOTIFY_KEY) !== '1') return;
+  const o = { body, icon: '/hq/icon-192.png', tag: 'hq', data: { to } }, w = await navigator.serviceWorker?.getRegistration('/hq/').catch(() => undefined);
+  if (w) return w.showNotification(title, o);
+  const n = new Notification(title, o); n.onclick = () => { window.focus(); window.history.pushState(null, '', `/hq/${to}`); n.close(); };
 }
 
 const TZ = 'Asia/Riyadh';

@@ -5,6 +5,7 @@ import type { Task } from '../types';
 import { ago, compact, date, money, num, pct, span, stamp, time, useHq, useLive } from './client';
 import { BarChart, Btn, Card, Empty, Field, Form, Icon, NotConnected, rel, Source, Stat, Tabs, Tag } from './kit';
 import { against, Coverage, isOff, PERIODS, Ranked, usePeriod, Wait, type Compare, type Kind } from './shared';
+import { Assistant } from './assistant';
 import { TaskRow } from './tasks';
 
 /* ================= TikTok ================= */
@@ -76,18 +77,6 @@ export function CentralOffice() {
       <Card title="Best content in 30 days, by engagement">{data.best ? <p className="hq-copy" dir="auto"><b>{data.best.url ? <a href={data.best.url} target="_blank" rel="noreferrer">{data.best.title ?? 'Untitled'}</a> : data.best.title ?? 'Untitled'}</b> with {num(data.best.views)} views. Source: TikTok.</p> : <Empty>No TikTok video from the last 30 days is synchronised.</Empty>}</Card>
       <Assistant />
     </>
-  );
-}
-export function Assistant() {
-  const { act, state, can } = useHq(), [log, setLog] = useState<{ role: 'user' | 'assistant'; text: string; source?: string }[]>([]), [q, setQ] = useState(''), [busy, setBusy] = useState(false);
-  if (!can('reports.read')) return null;
-  const ask = async (question: string) => { if (!question.trim() || busy) return; setBusy(true); setQ(''); const history = log.map(({ role, text }) => ({ role, text })); setLog([...log, { role: 'user', text: question }]); const r = await act<{ text: string; source: string }>('assistant.ask', { question, history }); if (r) setLog((l) => [...l, { role: 'assistant', text: r.text, source: r.source }]); setBusy(false); };
-  return (
-    <Card title="Ask about the company" aside={!state.aiReady && <span className="hq-copy dim">Direct answers only, no AI key</span>}>
-      {log.length > 0 && <div className="hq-thread chat" aria-live="polite">{log.map((m, i) => <div key={i} className={m.role === 'user' ? 'out' : 'in'}><p dir="auto">{m.text}</p>{m.source && <small>{m.source === 'ai' ? 'Written by AI from company records' : 'Read directly from company records'}</small>}</div>)}{busy && <div className="in"><p>Looking it up…</p></div>}</div>}
-      {!log.length && <div className="hq-chips">{['What happened today?', 'Why are orders delayed?', 'How many WhatsApp conversations are unanswered?', 'What needs approval?', 'What should be the priority tomorrow?', 'وش أهم أولويات بكرة؟'].map((s) => <button type="button" key={s} onClick={() => ask(s)}>{s}</button>)}</div>}
-      <form className="hq-ask" onSubmit={(e) => { e.preventDefault(); void ask(q); }}><input dir="auto" value={q} onChange={(e) => setQ(e.target.value)} placeholder="Ask in English or Arabic" aria-label="Question" maxLength={600} /><Btn kind="main" icon="send" disabled={busy || !q.trim()} aria-label="Ask" /></form>
-    </Card>
   );
 }
 

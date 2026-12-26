@@ -92,15 +92,18 @@ export function pathBetween(a: Spot, b: Spot): Point[] {
 }
 
 export interface Camera { x: number; y: number; scale: number }
-/** `fill`: a narrow strip beside a wide panel, where the building should cover the whole height. */
-export interface Region { left: number; top: number; width: number; height: number; fill?: boolean }
+/** `least`: how small the whole building may start, on a screen where that would hide the names.
+    `fill`: a narrow strip beside a wide panel, where the building should cover the whole height. */
+export interface Region { left: number; top: number; width: number; height: number; fill?: boolean; least?: number }
 export function overviewCamera(r: Region): Camera {
   const h = WORLD.h - WORLD.sky, contain = Math.min(r.width / WORLD.w, r.height / h);
   // On a phone the whole building would be too small to read: show about half of it and let people pan.
-  const scale = Math.max(contain, Math.min(0.5, (r.height * 0.86) / h));
+  const scale = Math.max(contain, r.least ?? Math.min(0.5, (r.height * 0.86) / h));
   const top = Math.max(0, (r.height - h * scale) / 2);
   return { scale, x: r.left + r.width / 2 - (WORLD.w / 2) * scale, y: r.top + top - WORLD.sky * scale };
 }
+/** As far out as people can go: the whole building on screen. */
+export const smallest = (r: Region) => Math.min(r.width / WORLD.w, r.height / (WORLD.h - WORLD.sky), overviewCamera(r).scale);
 export function roomCamera(id: RoomId, r: Region): Camera {
   if (r.fill) { const m = roomById[id], scale = r.height / (WORLD.h - WORLD.sky); return clampCamera({ scale, x: r.left + r.width / 2 - (m.x + m.w / 2) * scale, y: 0 }, r); }
   const m = roomById[id], pad = 30, scale = Math.min(3, (r.width) / (m.w + pad * 2), (r.height) / (m.h + pad * 2 + 30));

@@ -1,6 +1,8 @@
 import { errorResponse, HttpError, withSession } from '@/hq/core/auth';
 import { rosterById } from '@/hq/core/roster';
 import { can, visibleDepartments } from '@/hq/core/permissions';
+import { notificationsView } from '@/hq/core/notifications';
+import { overviewView } from '@/hq/core/overview';
 import { getTask, taskEvents, TaskError } from '@/hq/core/tasks';
 import { boardView, conversationView, DEPT_VIEWS, orderView, settingsView } from '@/hq/core/views';
 import { one, q } from '@/hq/db/client';
@@ -29,6 +31,8 @@ export async function GET(req: Request, ctx: { params: Promise<{ path: string[] 
         if (!c) throw new HttpError(404, 'This conversation no longer exists.');
         return Response.json(c);
       }
+      case 'overview': return Response.json(await overviewView(s));
+      case 'notifications': return Response.json(await notificationsView(s));
       case 'tasks': need('tasks.read'); return Response.json(await boardView(s));
       case 'task': {
         need('tasks.read');

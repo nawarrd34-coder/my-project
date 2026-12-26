@@ -13,6 +13,8 @@ import { backlog, metrics, type Metrics } from '../reports/metrics';
 import { duration, sar } from '../reports/report';
 import type { Provider } from '../types';
 import { modeOf } from '../workspace';
+import { notificationsView } from '../core/notifications';
+import { openTasks, ordersNeedingAttention, overviewView, sources, teamWork, type OpenTask } from '../core/overview';
 import { DELAY_LABEL, delayedOrders } from './rules';
 
 export interface Answer { text: string; source: 'ai' | 'data'; used: string[] }
@@ -42,6 +44,39 @@ async function taskList(s: Session, filter: 'open' | 'needs_approval' | 'overdue
   if (!can(s.role, 'tasks.read')) return 'not allowed for this role';
   const t = (await listTasks(s.workspace, visibleDepartments(s.role))).filter((x) => x.status !== 'completed' && (filter === 'open' || (filter === 'needs_approval' ? x.status === 'needs_approval' : x.due_at && new Date(x.due_at) < new Date())));
   return { count: t.length, tasks: t.slice(0, 25).map((x) => ({ number: x.number, title: x.title, department: x.department, priority: x.priority, status: x.status, due: x.due_at, question: x.approval?.question })) };
+}
+/** Each open task with the name of the person or position that has it. */
+async function responsibilities(s: Session) {
+  if (!can(s.role, 'tasks.read')) return 'not allowed for this role';
+  const by = new Map<string, OpenTask[]>();
+  for (const t of await openTasks(s)) by.set(t.responsible, [...(by.get(t.responsible) ?? []), t]);
+  return [...by].sort((a, b) => b[1].length - a[1].length).map(([responsible, t]) => ({ responsible, open: t.length, overdue: t.filter((x) => x.overdue).length, tasks: t.slice(0, 8).map((x) => ({ number: x.number, title: x.title, overdue: x.overdue, status: x.status })) }));
+}
+async function delayedTasks(s: Session) {
+  if (!can(s.role, 'tasks.read')) return 'not allowed for this role';
+  const t = (await openTasks(s)).filter((x) => x.overdue);
+  return { count: t.length, tasks: t.slice(0, 15).map((x) => ({ number: x.number, title: x.title, responsible: x.responsible, due: x.due_at, priority: x.priority })) };
+}
+const NAME = { salla: 'Salla', whatsapp: 'WhatsApp', tiktok: 'TikTok' };
+/** Why a source can't be used, or a warning to say first when what it gave is old. */
+async function about(s: Session, p: Provider): Promise<{ stop: string | null; note: string }> {
+  const x = (await sources(s))(p), what = { salla: 'order', whatsapp: 'WhatsApp', tiktok: 'TikTok' }[p];
+  if (x.state === 'restricted') return { stop: `Your role does not include ${what} data.`, note: '' };
+  if (x.state === 'disconnected') return { stop: `${NAME[p]} is not connected, so there is no ${what} data to answer from.`, note: '' };
+  return { stop: null, note: x.state === 'stale' ? `${NAME[p]} was last read ${x.asOf ? `${duration((Date.now() - Date.parse(x.asOf)) / 1000)} ago` : 'some time ago'}, so this may be out of date.\n` : '' };
+}
+async function team(s: Session) {
+  const t = await teamWork(s, dayStart(new Date())), src = await sources(s);
+  return { ...t, notIncluded: (['salla', 'whatsapp'] as const).flatMap((p) => ({ restricted: [`${NAME[p]}: not allowed for this role`], disconnected: [`${NAME[p]}: not connected`], live: [], stale: [`${NAME[p]}: figures are out of date`] })[src(p).state]) };
+}
+async function whatsNew(s: Session) {
+  const v = await overviewView(s), has = (x: string) => x === 'live' || x === 'stale', at = Date.parse(v.from);
+  const n = (await notificationsView(s)).items.filter((x) => Date.parse(x.at) >= at && !x.done && x.kind !== 'new_order');
+  return {
+    orders: has(v.orders.state) ? { newToday: v.orders.today, sales: v.orders.sales, completedToday: v.orders.completedToday, latest: v.orders.latest!.map((o) => ({ reference: o.reference, status: o.status_name, total: o.total })) } : v.orders.state === 'restricted' ? 'not allowed for this role' : 'not connected',
+    whatsapp: has(v.messages.state) ? { messagesToday: v.messages.today, newCustomersToday: v.messages.newConversations, waitingNow: v.messages.waiting } : v.messages.state === 'restricted' ? 'not allowed for this role' : 'not connected',
+    raisedToday: n.slice(0, 8).map((x) => x.title),
+  };
 }
 async function waiting(s: Session) {
   if (!can(s.role, 'whatsapp.read')) return 'not allowed for this role';
@@ -88,6 +123,11 @@ export async function ask(s: Session, question: string, history: { role: 'user' 
           tool('get_delayed_orders', 'Orders past their expected completion date, or in one stage longer than the limit, with the stage and the person responsible', z.object({}), () => lateOrders(s)),
           tool('get_unanswered_conversations', 'WhatsApp customers who are waiting for a reply right now', z.object({}), () => waiting(s)),
           tool('get_tasks', 'Tasks on the company board', z.object({ filter: z.enum(['open', 'needs_approval', 'overdue']) }), ({ filter }) => taskList(s, filter)),
+          tool('get_team_work_today', 'What each named person got done today: tasks completed, decisions, customer replies and orders completed. Work the software closed by itself is a separate number', z.object({}), () => team(s)),
+          tool('get_whats_new', 'What is new in the business today: orders, customers, and everything that was raised', z.object({}), () => whatsNew(s)),
+          tool('get_orders_needing_attention', 'Open orders that need someone now, why, and who is responsible for each', z.object({}), async () => (await about(s, 'salla')).stop ?? (await ordersNeedingAttention(s)).slice(0, 25)),
+          tool('get_responsibilities', 'Every open task grouped by the person or position responsible for it', z.object({}), () => responsibilities(s)),
+          tool('get_delayed_tasks', 'Tasks and orders past their date, with the person responsible', z.object({}), () => delayedTasks(s)),
         ],
         messages: [...history.slice(-6).map((h) => ({ role: h.role, content: h.text })), { role: 'user' as const, content: question }],
       });
@@ -105,23 +145,52 @@ export async function direct(s: Session, question: string): Promise<Answer> {
   const t = question.toLowerCase(), has = (...w: string[]) => w.some((x) => t.includes(x));
   const pre = modeOf(s.workspace) === 'demo' ? 'Demo data. ' : '';
   const ans = (text: string, ...used: string[]): Answer => ({ text: pre + text, source: 'data', used });
-  if (has('delay', 'late order', 'متأخر', 'تأخر', 'تاخر')) {
+  const n = (x: number, one: string, many = `${one}s`) => `${x} ${x === 1 ? one : many}`;
+  const aboutOrders = has('order', 'طلب'), aboutTasks = has('task', 'مهم', 'مهام', 'شغل');
+  if (has('responsible', 'which employee', 'who is', 'assigned to', 'مسؤول', 'مسئول', 'ماسك')) {
+    const r = await responsibilities(s);
+    if (typeof r === 'string') return ans('Your role does not include tasks.');
+    return ans(r.length ? `Open work by who is responsible:\n${r.slice(0, 8).map((x) => `${x.responsible} (${x.open}${x.overdue ? `, ${x.overdue} late` : ''}): ${x.tasks.slice(0, 4).map((t) => `#${t.number} ${t.title}`).join(', ')}${x.open > 4 ? ', …' : ''}`).join('\n')}` : 'No task is open, so nobody has one right now.', 'get_responsibilities');
+  }
+  if (has('accomplish', 'achiev', 'get done', 'got done', 'team do', 'team finish', 'أنجز', 'انجز', 'إنجاز', 'انجاز', 'سوى الفريق', 'سوا الفريق')) {
+    const w = await team(s), lines = w.people.map((p) => `${p.name}: ${[p.orders && `${n(p.orders, 'order')} completed`, p.completed && `${n(p.completed, 'task')} completed (${p.titles.join(', ')}${p.completed > p.titles.length ? ', …' : ''})`, p.decisions && n(p.decisions, 'decision'), p.replies && n(p.replies, 'reply', 'replies')].filter(Boolean).join(', ')}`);
+    const rest = [w.phoneReplies && `${n(w.phoneReplies, 'reply', 'replies')} from the phone app, which does not say who wrote them.`, w.automatic && `${n(w.automatic, 'task')} closed by themselves because the matter was settled.`, w.notIncluded.length && `Not included. ${w.notIncluded.join('. ')}.`].filter(Boolean);
+    return ans([lines.length ? `Today so far:\n${lines.join('\n')}` : 'Nothing is recorded under anyone\'s name today yet.', ...rest].join('\n'), 'get_team_work_today');
+  }
+  if (has('what is new', 'what\'s new', 'whats new', 'what’s new', 'anything new', 'جديد')) {
+    const w = await whatsNew(s), o = w.orders, m = w.whatsapp;
+    return ans([(await about(s, 'salla')).note.trim(), typeof o === 'string' ? (await about(s, 'salla')).stop! : `Orders: ${n(o.newToday!, 'new order')} today, sales ${sar(o.sales!)}, ${o.completedToday} completed.`,
+      typeof m === 'string' ? (await about(s, 'whatsapp')).stop! : `WhatsApp: ${n(m.messagesToday!, 'message')} today, ${n(m.newCustomersToday!, 'new customer')}, ${m.waitingNow} waiting for a reply.`,
+      w.raisedToday.length ? `Raised today: ${w.raisedToday.join('; ')}.` : 'Nothing else was raised today.'].filter(Boolean).join('\n'), 'get_whats_new');
+  }
+  if (aboutOrders && has('attention', 'need', 'انتباه', 'متابع', 'تحتاج', 'يحتاج', 'اهتمام')) {
+    const a = await about(s, 'salla'); if (a.stop) return ans(a.stop);
+    const l = await ordersNeedingAttention(s);
+    return ans(a.note + (l.length ? `${n(l.length, 'order needs', 'orders need')} attention:\n${l.slice(0, 8).map((x) => `${x.reference}: ${x.why.replace(/^./, (c) => c.toLowerCase())}, ${x.responsible ? `with ${x.responsible}` : 'nobody is assigned'}`).join('\n')}` : 'No order needs attention right now.'), 'get_orders_needing_attention');
+  }
+  if (aboutTasks && (has('delay', 'overdue', 'متأخر', 'متاخر', 'تأخر', 'تاخر') || /\blate\b/.test(t))) {
+    const l = await delayedTasks(s);
+    if (typeof l === 'string') return ans('Your role does not include tasks.');
+    return ans(l.count ? `${n(l.count, 'task is', 'tasks are')} late:\n${l.tasks.slice(0, 8).map((x) => `#${x.number} ${x.title}, with ${x.responsible}`).join('\n')}` : 'No task is late right now.', 'get_delayed_tasks');
+  }
+  if (has('delay', 'late order', 'متأخر', 'متاخر', 'تأخر', 'تاخر')) {
     const l = await lateOrders(s);
     if (typeof l === 'string') return ans('Your role does not include order data.');
     if (!l.count) return ans('No order is past its stage limit right now.', 'get_delayed_orders');
     return ans(`${l.count} orders are past their stage limit: ${Object.entries(l.byStage).map(([k, v]) => `${v} ${k}`).join(', ')}. The oldest is ${l.oldest[0].reference}, ${l.oldest[0].stage} for ${duration(l.oldest[0].waitingHours * 3600)}. The records show where orders are stuck, not why; the reason has to come from the team.`, 'get_delayed_orders');
   }
-  if (has('unanswered', 'whatsapp', 'واتس', 'رسائل', 'محادث', 'رد')) {
+  if (has('unanswered', 'whatsapp', 'conversation', 'customers are waiting', 'واتس', 'رسائل', 'محادث', 'رد')) {
     const w = await waiting(s);
-    if (typeof w === 'string') return ans('Your role does not include WhatsApp data.');
+    const a = await about(s, 'whatsapp');
+    if (typeof w === 'string' || a.stop) return ans(a.stop ?? 'Your role does not include WhatsApp data.');
     const m = await safeMetrics(s, ...range('today'));
     const today = typeof m.whatsapp === 'string' ? `WhatsApp is ${m.whatsapp}.` : `Today: ${m.whatsapp.incoming} messages from ${m.whatsapp.conversations} customers.`;
-    return ans(`${w.unanswered} ${w.unanswered === 1 ? 'conversation is' : 'conversations are'} waiting for a reply${w.unanswered ? `; the longest has waited ${w.longestWait}` : ''}. ${today}`, 'get_unanswered_conversations', 'get_metrics');
+    return ans(`${a.note}${w.unanswered} ${w.unanswered === 1 ? 'conversation is' : 'conversations are'} waiting for a reply${w.unanswered ? `; the longest has waited ${w.longestWait}` : ''}. ${today}`, 'get_unanswered_conversations', 'get_metrics');
   }
-  if (has('approv', 'موافق', 'اعتماد')) {
+  if (has('approv', 'decision', 'موافق', 'قرار', 'اعتماد')) {
     const l = await taskList(s, 'needs_approval');
     if (typeof l === 'string') return ans('Your role does not include tasks.');
-    return ans(l.count ? `${l.count} tasks need approval:\n${l.tasks.slice(0, 8).map((x) => `#${x.number} ${x.title}`).join('\n')}` : 'Nothing is waiting for approval.', 'get_tasks');
+    return ans(l.count ? `${n(l.count, 'thing waits', 'things wait')} for approval:\n${l.tasks.slice(0, 8).map((x) => `#${x.number} ${x.title}${x.question ? `. ${x.question}` : ''}`).join('\n')}` : 'Nothing is waiting for approval.', 'get_tasks');
   }
   if (has('priorit', 'tomorrow', 'focus', 'أولوي', 'اولوي', 'غد', 'بكر')) {
     const [b, l, o] = [await backlog(s.workspace), await taskList(s, 'open'), await lateOrders(s)];
@@ -133,7 +202,7 @@ export async function direct(s: Session, question: string): Promise<Answer> {
     const r = has('yesterday', 'أمس', 'امس') ? 'yesterday' : has('week', 'أسبوع', 'اسبوع') ? 'this_week' : has('month', 'شهر') ? 'this_month' : 'today';
     return ans(describe(await safeMetrics(s, ...range(r)), { yesterday: 'Yesterday', this_week: 'This week so far', this_month: 'This month so far', today: 'Today so far' }[r]), 'get_metrics');
   }
-  return ans('Without an AI key I can answer questions about today, yesterday, this week or month, delayed orders, unanswered WhatsApp conversations, approvals and priorities. Add ANTHROPIC_API_KEY to ask anything else.');
+  return ans(`${aiReady() ? 'The AI service did not answer just now, and this question needs it.' : 'This question needs AI, which is not switched on yet.'} Straight from the records I can tell you what the team got done today, what is new, which tasks are late, which orders need attention, who is waiting on WhatsApp, who is responsible for what, and what needs approval.`);
 }
 type Safe = Awaited<ReturnType<typeof safeMetrics>>;
 function describe(m: Safe, label: string) {

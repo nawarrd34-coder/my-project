@@ -4,7 +4,7 @@ import type { ReportData } from '../reports/report';
 import type { MeetingKind } from '../types';
 import { ago, date, stamp, useHq, useLive } from './client';
 import { BarChart, Btn, Card, Delta, Empty, Icon, Tabs, Tag } from './kit';
-import { Assistant } from './offices';
+import { Assistant } from './assistant';
 
 interface Report { id: string; kind: MeetingKind; period_start: string; period_end: string; data: ReportData; narrative: string | null; created_at: string }
 const KIND: Record<MeetingKind, string> = { daily: 'Daily', weekly: 'Weekly', monthly: 'Monthly' };

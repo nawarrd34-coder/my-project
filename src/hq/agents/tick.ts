@@ -1,5 +1,6 @@
 import { asCompany, asSystem, lease, one, q } from '../db/client';
 import { activeCompanies } from '../core/company';
+import { checkOverdue, tidyNotifications } from '../core/notifications';
 import { companyOf, modeOf, workspaceOf } from '../workspace';
 import { publish } from '../core/events';
 import { ensureWorkspace } from '../core/employees';
@@ -54,10 +55,12 @@ async function pass(ws: Workspace, force: boolean): Promise<string[]> {
     await Promise.all(jobs);
   }
   await runAllRules(ws);
+  await checkOverdue(ws);
   did.push('ran agent checks');
   if (await one(`select 1 from hq.integrations where workspace = $1 and (connected_at is not null or last_sync_at is not null) limit 1`, [ws])) { await dueReports(ws); await correctReports(ws); }
   const ended = await q(`update hq.meetings set status = 'done', ended_at = now() where workspace = $1 and status = 'running' and started_at < now() - interval '30 minutes' returning id`, [ws]);
   if (ended.length) await publish(ws, 'meetings', 'employees');
+  await tidyNotifications(ws);
   await q(`delete from hq.realtime where workspace = $1 and at < now() - interval '1 hour'`, [ws]);
   await q(`delete from hq.agent_runs where workspace = $1 and started_at < now() - interval '3 days'`, [ws]);
   await q(`delete from hq.site_checks where workspace = $1 and at < now() - interval '30 days'`, [ws]);

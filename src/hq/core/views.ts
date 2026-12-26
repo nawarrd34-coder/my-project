@@ -10,6 +10,7 @@ import type { OrderStage, PaymentState, Provider, Role, Task, Workspace } from '
 import { modeOf, workspaceOf } from '../workspace';
 import type { Session } from './auth';
 import { branding, getCompany } from './company';
+import { bell } from './notifications';
 import { listEmployees } from './employees';
 import { can, ROLE_PERMISSIONS, visibleDepartments } from './permissions';
 import { getSettings } from './settings';
@@ -34,9 +35,9 @@ export const integrationRows = (ws: Workspace) => q<IntegrationRow>('select * fr
 
 export async function stateView(s: Session) {
   const ws = s.workspace, p = periodFor('daily', new Date());
-  const [employees, rows, cur, prev, tasks, bl, company, meeting] = await Promise.all([
+  const [employees, rows, cur, prev, tasks, bl, company, notifications, meeting] = await Promise.all([
     listEmployees(ws), integrationRows(ws), metrics(ws, p.from, p.to), baseline(ws, p.prevFrom, p.prevTo),
-    can(s.role, 'tasks.read') ? listTasks(ws, visibleDepartments(s.role), 60) : [], backlog(ws), getCompany(s.companyId),
+    can(s.role, 'tasks.read') ? listTasks(ws, visibleDepartments(s.role), 60) : [], backlog(ws), getCompany(s.companyId), bell(s),
     one<{ id: string; kind: string; report_id: string | null; started_at: string; started_by: string | null }>(`select id, kind, report_id, started_at, started_by from hq.meetings where workspace = $1 and status = 'running' order by started_at desc limit 1`, [ws]),
   ]);
   const integrations = rows.map((r) => viewIntegration(r, ws));
@@ -60,8 +61,7 @@ export async function stateView(s: Session) {
       responseRate: stat(can(s.role, 'whatsapp.read'), 'whatsapp', cur.whatsapp.rate, prev.whatsapp.rate),
     },
     counts: { open: open.length, approvals: can(s.role, 'approvals.decide') ? bl.approvals : 0, unanswered: can(s.role, 'whatsapp.read') && has('whatsapp') ? bl.unanswered : null, delayed: can(s.role, 'orders.read') && has('salla') ? bl.delayed : null },
-    // Late orders this person has to act on: their own, and those nobody has taken yet.
-    alerts: open.filter((t) => t.rule === 'order-delay' && (t.for_user === s.userId || (!t.for_user && can(s.role, 'orders.write')))).slice(0, 20).map((t) => ({ id: t.id, number: t.number, title: t.title, detail: t.description, priority: t.priority, mine: t.for_user === s.userId })),
+    notifications,
     pending: open.slice(0, 4).map((t) => ({ id: t.id, number: t.number, title: t.title, priority: t.priority, status: t.status, created_at: t.created_at, department: t.department })),
   };
 }

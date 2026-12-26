@@ -792,8 +792,8 @@ test('an order past its expected date alerts the person responsible; moving the 
   const id = (await row<{ id: string }>(`select id from hq.users where name = 'Lama'`)).id;
   await act('order.work', { orderId: '430', dueAt: ago(3).toISOString() });
   const t = await taskFor('order-delay', '430'); assert.deepEqual([t.status, t.for_user], ['assigned', id]); assert.match(t.title, /1430/);
-  const me = await m.views.stateView({ ...owner, userId: id, role: 'ecommerce' }); assert.ok(me.alerts.find((a) => a.id === t.id));
-  assert.equal((await m.views.stateView(owner)).alerts.find((a) => a.id === t.id), undefined, 'the alert is for one person');
+  const told = async (userId: string) => (await m.notifications.notificationsView({ ...owner, userId, role: 'ecommerce' })).items.some((x) => x.taskId === t.id && x.kind === 'late');
+  assert.ok(await told(id)); assert.ok(!(await told('00000000-0000-4000-8000-000000000009')), 'not a colleague who is not responsible');
   const says = async () => (await row<{ description: string }>(`select description from hq.tasks where id = '${t.id}'`)).description;
   assert.match(await says(), /Responsible: Lama\. Value/);
   await act('order.work', { orderId: '430', assignee: null }); assert.match(await says(), /Nobody is assigned to it yet\. Value/);

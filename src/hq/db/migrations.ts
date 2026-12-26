@@ -293,4 +293,31 @@ create policy server_only on hq.leases to hq_company using (false);
 create policy server_only on hq.login_attempts to hq_company using (false);
 `,
   },
+  {
+    id: '007_notifications',
+    sql: `
+-- Points at the task or report it is about; what it says is read from there.
+create table hq.notifications (
+  id uuid primary key default gen_random_uuid(), workspace text not null, kind text not null,
+  task_id uuid references hq.tasks(id) on delete cascade, report_id uuid references hq.reports(id) on delete cascade, title text,
+  at timestamptz not null default now(), unique (workspace, task_id, kind), unique (workspace, report_id), check (num_nonnulls(task_id, report_id) = 1)
+);
+create index on hq.notifications (workspace, at desc);
+create table hq.notification_reads (
+  workspace text not null, user_id uuid not null references hq.users(id) on delete cascade, notification_id uuid not null references hq.notifications(id) on delete cascade,
+  primary key (workspace, user_id, notification_id)
+);
+create index on hq.notification_reads (notification_id);
+create table hq.notification_prefs (
+  workspace text not null, user_id uuid not null references hq.users(id) on delete cascade, prefs jsonb not null, primary key (workspace, user_id)
+);
+do $$ declare t text; mine text := '(workspace in (current_setting(''hq.live'', true), current_setting(''hq.demo'', true)))'; begin
+  foreach t in array array['notifications','notification_reads','notification_prefs'] loop
+    execute format('alter table hq.%I enable row level security', t);
+    execute format('grant select, insert, update, delete on hq.%I to hq_company', t);
+    execute format('create policy own_company on hq.%I to hq_company using %s with check %s', t, mine, mine);
+  end loop;
+end $$;
+`,
+  },
 ];

@@ -98,6 +98,37 @@ Pictures, voice notes and documents up to 16 MB are copied into the database, be
 
 Available: followers, total likes, and views, likes, comments and shares per public video. Not available to this kind of app: the text of comments, messages, views per day, audience details and private videos. TikTok gives running totals only, so the headquarters stores one snapshot a day. "Views gained" and "followers gained" appear after the second day.
 
+## Phones and tablets
+
+On a phone `/hq` opens on the owner's home instead of the building: decisions, today's figures, a question box, important updates, new orders, waiting customers, the team, the daily summary and every office. The tabs at the bottom lead to Approvals, Ask, Alerts and Building. **Building** is the full pixel headquarters: drag with one finger, pinch to zoom, tap a room or a person, or choose an office from the list. Turning the phone puts the room beside its workspace. A tablet held upright shows the room above its workspace.
+
+To open it like an app: on an iPhone, Safari > **Share > Add to Home Screen**; on Android, Chrome > menu > **Add to Home screen**. It needs the https address.
+
+## Notifications
+
+The bell (or **Alerts** on a phone) collects decisions that wait, new orders, unanswered customers, late orders and tasks, low stock, system problems and finished reports. Each person sees only what their role can open, and chooses per kind in **Settings > Notifications**: *Alert me*, *Only in the list* or *Off*, with quiet hours in Riyadh time.
+
+**This device** adds notifications from the phone or computer itself while the headquarters is open in the background. Nothing is sent to a device where it is fully closed; that needs a push service, which is not built yet.
+
+## The assistant
+
+**Ask** answers from the synchronised records and says when something is not connected, out of date or not part of the person's role. Without an AI key it answers these directly, in English, also when asked in Arabic: what the team did today, what is new, late tasks, late orders, orders that need attention, waiting customers, who is responsible for what, what needs approval, and priorities. Any other question needs `ANTHROPIC_API_KEY`. It can't change anything.
+
+## More than one company
+
+One installation can hold several companies. Each has its own headquarters, name, colour, logo, people, roles, integrations, reports and assistant. There is no public sign-up. On the server:
+
+```bash
+npm run hq:company -- "Company name" owner@example.com "Owner name"
+```
+
+It asks for the first password. The owner then signs in at `/hq/login` like everyone else, and finds their own webhook addresses in **Settings > Integrations**.
+
+- Every request works as the company of the person signed in, and the database itself refuses the rows of any other company. For that the first start creates a database role, `hq_company`, so the user in `DATABASE_URL` needs permission to create roles (`CREATEROLE`). Without it the start stops with a message that says so.
+- Platform keys in the server's environment belong to the first company only. The others enter theirs in Settings.
+- `ANTHROPIC_API_KEY` is one key for the whole server, so its cost is shared. The assistant only ever receives the records of the company that asks.
+- Not built: sign-up, billing, a separate web address per company, and different roles for one person in two companies.
+
 ## Backups
 
 Supabase makes daily backups on paid plans and none on the free plan. Also keep your own copy, away from the host:

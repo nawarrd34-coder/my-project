@@ -5,6 +5,7 @@ import { ROSTER } from '../core/roster';
 import type { settingsView } from '../core/views';
 import { ago, date, markOf, ROLES, useHq, useLive } from './client';
 import { Btn, Card, Empty, Field, Form, Tabs, Tag } from './kit';
+import { NotifySettings } from './alerts';
 import { Audit } from './offices';
 
 type Data = Awaited<ReturnType<typeof settingsView>>;
@@ -19,7 +20,7 @@ export function SettingsView() {
   return (
     <>
       <Tabs label="Settings" value={tab} set={setTab} items={own ? [{ id: 'account', label: 'Account' }, { id: 'notify', label: 'Notifications' }] : [{ id: 'integrations', label: 'Integrations' }, { id: 'rules', label: 'Rules' }, { id: 'team', label: 'People and roles' }, { id: 'ai', label: 'Company and AI' }, { id: 'notify', label: 'Notifications' }, { id: 'account', label: 'Account' }, { id: 'log', label: 'Audit log' }]} />
-      {tab === 'integrations' && data && <Integrations d={data} />}{tab === 'rules' && data && <Rules d={data} />}{tab === 'team' && data && <People d={data} />}{tab === 'ai' && data && <Ai d={data} />}{tab === 'notify' && <Notify />}{tab === 'account' && <Account />}{tab === 'log' && data && (data.audit.length ? <Audit rows={data.audit as never} /> : <Empty>Nothing is recorded yet.</Empty>)}
+      {tab === 'integrations' && data && <Integrations d={data} />}{tab === 'rules' && data && <Rules d={data} />}{tab === 'team' && data && <People d={data} />}{tab === 'ai' && data && <Ai d={data} />}{tab === 'notify' && <NotifySettings />}{tab === 'account' && <Account />}{tab === 'log' && data && (data.audit.length ? <Audit rows={data.audit as never} /> : <Empty>Nothing is recorded yet.</Empty>)}
     </>
   );
 }
@@ -142,12 +143,6 @@ function Ai({ d }: { d: Data }) {
     <Company d={d} />
     <Card title="AI" aside={<Tag tone={!d.aiReady ? 'warn' : h && !h.ok ? 'bad' : 'ok'}>{!d.aiReady ? 'Off' : h && !h.ok ? 'Failing' : 'On'}</Tag>}><p className="hq-copy">{d.aiReady ? 'AI writes report summaries, reply drafts, task recommendations and answers in the meeting room.' : 'Set ANTHROPIC_API_KEY on the server to turn it on. Until then reports have no written summary, reply drafts use a template, and the assistant answers a fixed set of questions straight from the records.'}</p><ul className="hq-list"><li>It never sends a message, changes an order, or approves anything.</li><li>A customer’s stored phone number is never sent to it. Customer names and messages are sent only when someone asks for a reply draft, a recommendation, or who is waiting.</li><li>HQ_AI=off turns it off without removing the key.</li></ul>{d.aiReady && <>{h ? <p className={`hq-copy ${h.ok ? 'dim' : 'bad'}`}>{h.ok ? `Last answered ${ago(h.at)}.` : `Last call failed ${ago(h.at)}. ${h.error}`}</p> : <p className="hq-copy dim">It has not been used yet.</p>}<Btn run={async () => { const r = await act<{ message: string }>('ai.test'); if (r) toast('ok', r.message); }}>Test the connection</Btn></>}</Card>
   </>;
-}
-export const NOTIFY_KEY = 'hq-notify';
-function Notify() {
-  const { toast } = useHq(), [on, setOn] = useState(false);
-  useEffect(() => setOn(localStorage.getItem(NOTIFY_KEY) === '1' && Notification?.permission === 'granted'), []);
-  return <Card title="Notifications on this device"><p className="hq-copy">New approvals and urgent tasks always appear inside the headquarters. You can also get a system notification while this tab is open in the background.</p><Btn kind={on ? 'soft' : 'main'} run={async () => { if (on) { localStorage.removeItem(NOTIFY_KEY); setOn(false); return; } if (!('Notification' in window)) return toast('error', 'This browser has no notifications.'); if ((await Notification.requestPermission()) !== 'granted') return toast('error', 'The browser did not allow notifications.'); localStorage.setItem(NOTIFY_KEY, '1'); setOn(true); toast('ok', 'Notifications are on.'); }}>{on ? 'Turn off' : 'Turn on'}</Btn></Card>;
 }
 function Account() {
   const { state, act, toast } = useHq(), [ask, setAsk] = useState(false), to = state.workspace === 'demo' ? 'live' : 'demo';

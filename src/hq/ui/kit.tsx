@@ -2,16 +2,16 @@
 import { HugeiconsIcon } from '@hugeicons/react';
 import {
   Add01Icon, AiMagicIcon, Alert02Icon, ArrowLeft01Icon, ArrowUpRight01Icon, Building03Icon, Cancel01Icon, ChartHistogramIcon, CheckListIcon, CheckmarkCircle02Icon, Clock01Icon, Coins01Icon,
-  Delete02Icon, Home01Icon, Lamp02Icon, Loading03Icon, Logout01Icon, Notification01Icon, PaintBoardIcon, Presentation01Icon, PrinterIcon, Refresh01Icon, Search01Icon, SentIcon, Settings01Icon, ShoppingBag01Icon,
+  AiChat02Icon, Delete02Icon, Home01Icon, Lamp02Icon, Loading03Icon, Logout01Icon, Notification01Icon, PaintBoardIcon, Presentation01Icon, PrinterIcon, Refresh01Icon, Search01Icon, SentIcon, Settings01Icon, ShoppingBag01Icon,
   SofaIcon, SourceCodeIcon, TaskDone01Icon, TiktokIcon, UserGroupIcon, WhatsappIcon,
 } from '@hugeicons/core-free-icons';
-import { useId, useRef, useState, type ButtonHTMLAttributes, type ReactNode } from 'react';
+import { useEffect, useId, useRef, useState, type ButtonHTMLAttributes, type ReactNode } from 'react';
 import { ago, compact, num, useHq } from './client';
 
 const ICONS = {
   home: Home01Icon, light: Lamp02Icon, reports: ChartHistogramIcon, tasks: CheckListIcon, meetings: Presentation01Icon, team: UserGroupIcon, settings: Settings01Icon, back: ArrowLeft01Icon, close: Cancel01Icon, refresh: Refresh01Icon,
   alert: Alert02Icon, bell: Notification01Icon, salla: ShoppingBag01Icon, whatsapp: WhatsappIcon, social: TiktokIcon, ok: CheckmarkCircle02Icon, done: TaskDone01Icon, logout: Logout01Icon, clock: Clock01Icon, creative: PaintBoardIcon,
-  it: SourceCodeIcon, finance: Coins01Icon, central: Building03Icon, lobby: SofaIcon, loading: Loading03Icon, send: SentIcon, ai: AiMagicIcon, search: Search01Icon, add: Add01Icon, trash: Delete02Icon, open: ArrowUpRight01Icon, print: PrinterIcon,
+  it: SourceCodeIcon, finance: Coins01Icon, central: Building03Icon, lobby: SofaIcon, loading: Loading03Icon, send: SentIcon, ai: AiMagicIcon, chat: AiChat02Icon, search: Search01Icon, add: Add01Icon, trash: Delete02Icon, open: ArrowUpRight01Icon, print: PrinterIcon,
   operations: CheckmarkCircle02Icon, meeting: Presentation01Icon,
 };
 export type IconName = keyof typeof ICONS;
@@ -58,7 +58,9 @@ export const Stat = ({ label, value, delta, good, vs, note, big, tone, onClick }
 export const Tag = ({ tone, children }: { tone?: string; children: ReactNode }) => <span className={`hq-tag ${tone ?? ''}`}>{children}</span>;
 
 export function Tabs<T extends string>({ value, set, items, label }: { value: T; set: (v: T) => void; items: { id: T; label: string; n?: number | null }[]; label: string }) {
-  return <div className="hq-tabs" role="tablist" aria-label={label}>{items.map((i) => <button key={i.id} type="button" role="tab" aria-selected={value === i.id} onClick={() => set(i.id)}>{i.label}{i.n ? <em>{i.n}</em> : null}</button>)}</div>;
+  // Where the tabs scroll sideways, the open one is brought into view.
+  const row = useRef<HTMLDivElement>(null); useEffect(() => { const r = row.current, on = r?.querySelector<HTMLElement>('[aria-selected=true]'); if (r && on) r.scrollLeft = on.offsetLeft - (r.clientWidth - on.offsetWidth) / 2; }, [value]);
+  return <div className="hq-tabs" role="tablist" aria-label={label} ref={row}>{items.map((i) => <button key={i.id} type="button" role="tab" aria-selected={value === i.id} onClick={() => set(i.id)}>{i.label}{i.n ? <em>{i.n}</em> : null}</button>)}</div>;
 }
 
 const NAMES = { salla: 'Salla', whatsapp: 'WhatsApp', tiktok: 'TikTok' };

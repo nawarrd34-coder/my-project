@@ -2,6 +2,7 @@ import { one, q } from '../db/client';
 import { audit, publish } from '../core/events';
 import { lastComplete, periodFor, type Period } from '../core/time';
 import type { MeetingKind, Provider, Workspace } from '../types';
+import { reportReady } from '../core/notifications';
 import { modeOf } from '../workspace';
 import { narrate } from './ai';
 import { backlog, baseline, metrics, type Backlog, type Metrics } from './metrics';
@@ -117,6 +118,7 @@ export async function correctReports(ws: Workspace) {
   return old.length;
 }
 
+const readyTitle = (k: MeetingKind, from: Date) => { const f = (o: Intl.DateTimeFormatOptions) => new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Riyadh', ...o }).format(from); return k === 'daily' ? `Daily summary of ${f({ weekday: 'long', day: 'numeric', month: 'long' })}` : k === 'weekly' ? `Report of the week from ${f({ day: 'numeric', month: 'long' })}` : `Report of ${f({ month: 'long', year: 'numeric' })}`; };
 const PATIENCE = 6 * 3600_000;
 /**
  * Writes yesterday's, last week's and last month's reports once each has ended and every connected platform has
@@ -130,6 +132,6 @@ export async function dueReports(ws: Workspace, at = new Date()) {
     if (at.getTime() - p.to.getTime() < PATIENCE && (loading || sources.some((i) => behind(i, p.to)))) continue;
     if (loading && !(await one(`select 1 from hq.reports where workspace = $1 limit 1`, [ws]))) continue; // first day: wait for the history
     const have = await one(`select 1 from hq.reports where workspace = $1 and kind = $2 and period_start = $3::timestamptz and (data->>'partial') = 'false'`, [ws, kind, p.from.toISOString()]);
-    if (!have) { await saveReport(ws, kind, { complete: true, at }); await audit(ws, 'operations', 'report.generated', kind); }
+    if (!have) { const id = await saveReport(ws, kind, { complete: true, at }); await reportReady(ws, id, readyTitle(kind, p.from)); await audit(ws, 'operations', 'report.generated', kind); }
   }
 }

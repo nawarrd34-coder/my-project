@@ -18,7 +18,7 @@ function OpenWhatsapp() {
   useEffect(() => setPhone(matchMedia('(pointer: coarse)').matches), []);
   return <div className="hq-openwa">
     <a className="hq-btn wa" href={phone ? 'whatsapp://app' : 'https://web.whatsapp.com/'} target={phone ? undefined : '_blank'} rel="noreferrer"><Icon n="whatsapp" s={20} />OPEN WHATSAPP</a>
-    <small>{phone ? <>Opens the app on this phone. <a href="https://web.whatsapp.com/" target="_blank" rel="noreferrer">WhatsApp Web</a></> : 'Opens WhatsApp Web with our existing account. You sign in there with your phone, never here.'}</small>
+    <small>{phone ? <>Opens the app on this device. <a href="https://web.whatsapp.com/" target="_blank" rel="noreferrer">WhatsApp Web</a></> : 'Opens WhatsApp Web with our existing account. You sign in there with your phone, never here.'}</small>
   </div>;
 }
 /** Before the connection: what it takes to keep the number, and that nothing has been touched. */
