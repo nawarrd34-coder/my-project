@@ -4,7 +4,8 @@ rem It works from the project folder, or from the folder that holds the download
 setlocal EnableExtensions DisableDelayedExpansion
 title YouthStudio headquarters
 set "NAME=my-project-claude-eager-ritchie-riuc5t"
-set "ROOT=C:\youthstudio"
+rem In the user's own folder: other accounts on the computer can write to a new folder directly under C:\.
+set "ROOT=%USERPROFILE%\youthstudio"
 set "PATH=%PATH%;%ProgramFiles%\nodejs"
 rem Windows' own tools by their full path, so that a program of the same name in Downloads is never started.
 set "SYS=%SystemRoot%\System32"
@@ -25,7 +26,10 @@ if exist "%~dp0%NAME%.zip" set "ZIP=%~dp0%NAME%.zip"
 if not defined ZIP goto nozip
 echo   Extracting the project to %ROOT%
 if not exist "%ROOT%" mkdir "%ROOT%"
-"%SYS%\tar.exe" -xf "%ZIP%" -C "%ROOT%"
+cd /d "%ROOT%"
+if errorlevel 1 goto failed
+rem Without paths on its command line, because it can misread names in other alphabets.
+"%SYS%\tar.exe" -xf - < "%ZIP%"
 if errorlevel 1 goto failed
 if not exist "%ROOT%\%NAME%\scripts\hq-local.mjs" goto nozip
 set "APP=%ROOT%\%NAME%"
