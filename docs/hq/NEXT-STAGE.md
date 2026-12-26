@@ -37,7 +37,7 @@ Checked against the official pages of Salla, Vercel, Supabase, Meta and TikTok o
 ### Demo store
 
 3. Create a demo store from the Partners dashboard, or later on the app's page under **App Testing**. If it asks for a code, the default is `1111`.
-4. Add three products: one with plenty of stock, one with 2 pieces, one with none.
+4. Add three **digital** products: two without a limit, and one limited to 2 copies.
 
 ### App
 
@@ -178,7 +178,6 @@ Meta's guide also lists `business_management` for the token. The headquarters do
 ### What the owner tells us (no secrets)
 
 - WhatsApp: the country code of the number, how long it has been in use, app version, whether another service or the Meta Business Suite inbox is connected to it, whether broadcast lists or WhatsApp for Windows are used, and whether you administer the business portfolio. Not the number itself.
-- Salla: what **تم التنفيذ** means in your store. Ready to ship, or already received by the customer?
 - Whether customer data may be stored in Frankfurt. Neither Supabase nor Vercel offers a region in Saudi Arabia, so ask your legal adviser before stage G.
 
 ---
@@ -205,6 +204,9 @@ A stage is finished when every line passes. If one fails, we stop, fix it, and r
 | Change its status in Salla | The change appears here too |
 | Request a status change in the headquarters | Nothing changes in Salla until the owner approves. Then it changes once |
 | Reject another request | Nothing changes in Salla |
+| Take one order through مراجعة طلب, قيد التنفيذ and تم التنفيذ | Each step appears in Salla and here, the review and work tasks open and close, and the completion record shows date, employee and duration |
+| Set an expected date and let it pass | The order is marked late and its employee is told |
+| Refund one order in Salla | Revenue falls by that amount, total sales don't |
 | Compare one day's sales by hand | The same total |
 | Uninstall the app from the demo store | The headquarters shows Salla as disconnected |
 | Leave it connected for 15 days | Still connected: access was renewed by itself |
@@ -223,6 +225,7 @@ A stage is finished when every line passes. If one fails, we stop, fix it, and r
 | Wait past the reply target | One overdue task opens |
 | Ask for an AI or template draft | It stays a draft until a person presses Send |
 | Send the reply | It arrives, and the task closes |
+| Compare the dashboard after ten messages | Received, sent, unread and answered match a count by hand |
 | Send a picture | It can be opened in the headquarters |
 | Try a free reply 24 hours later | Refused. An approved template is offered |
 | Press **Disconnect**, then send a message to the test number | Nothing arrives, and replies are refused until you connect again |

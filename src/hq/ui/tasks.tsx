@@ -6,7 +6,7 @@ import { ago, stamp, useHq, useLive } from './client';
 import { Btn, Card, Empty, Field, Form, Icon, Stat, Tabs, Tag } from './kit';
 
 export const STATUS: Record<TaskStatus, string> = { detected: 'Detected', assigned: 'Assigned', in_progress: 'In progress', needs_approval: 'Needs approval', completed: 'Completed' };
-const DEPTS: Record<string, string> = { ecommerce: 'Salla HQ', support: 'WhatsApp Support', social: 'Social Media', creative: 'Creative Studio', operations: 'Operations', finance: 'Finance', it: 'IT', management: 'Management' };
+const DEPTS: Record<string, string> = { ecommerce: 'Salla HQ', support: 'WhatsApp HQ', social: 'Social Media', creative: 'Creative Studio', operations: 'Operations', finance: 'Finance', it: 'IT', management: 'Management' };
 export const PRIORITY: Record<Priority, string> = { urgent: 'Urgent', high: 'High', normal: 'Normal', low: 'Low' };
 const late = (t: Task) => t.status !== 'completed' && !!t.due_at && new Date(t.due_at) < new Date();
 interface BoardData { tasks: Task[]; canDecide: boolean; canWrite: boolean; counts: Record<'total' | 'open' | 'in_progress' | 'completed' | 'overdue' | 'high' | 'approvals', number> }

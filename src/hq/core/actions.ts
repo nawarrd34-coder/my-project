@@ -1,10 +1,10 @@
 import { z } from 'zod';
-import { checkConversations, runAllRules } from '../agents/rules';
+import { checkConversations, checkOrders, responsible, runAllRules } from '../agents/rules';
 import { runAgentOnTask, suggestReply } from '../agents/suggest';
 import { tick } from '../agents/tick';
 import { ask } from '../agents/assistant';
 import { one, q } from '../db/client';
-import { SALLA_STATUSES, stageFor, syncSalla, testSalla, updateOrderStatus } from '../integrations/salla';
+import { REQUESTABLE, SALLA_STATUSES, stageFor, syncSalla, testSalla, updateOrderStatus } from '../integrations/salla';
 import { disconnect, saveCredentials, setDeliveryKey, settlePrevious } from '../integrations/store';
 import { syncTiktok } from '../integrations/tiktok';
 import { retryEvent } from '../integrations/webhooks';
@@ -16,7 +16,7 @@ import { assertAttempts, changePassword, HttpError, noteAttempt, setPassword, ty
 import { hashPassword, sha256 } from './crypto';
 import { demoReady, resetDemo, seedDemo, simulate, SIMULATIONS } from './demo';
 import { audit, publish } from './events';
-import { ROLE_PERMISSIONS, visibleDepartments } from './permissions';
+import { can, ROLE_PERMISSIONS, visibleDepartments } from './permissions';
 import { rosterById } from './roster';
 import { getSettings, OperationsSettings, putSetting } from './settings';
 import { createTask, getTask, setStatus } from './tasks';
@@ -35,6 +35,38 @@ async function visibleTask(s: Session, taskId: string) {
   return t;
 }
 const liveOnly = (s: Session) => { if (s.workspace !== 'live') throw new HttpError(400, 'Switch to the live workspace to change integrations.'); };
+
+const Decision = z.object({ id: uuid, decision: z.enum(['approved', 'rejected', 'changes']), note: z.string().max(1000).optional(), assignee: id.optional() });
+async function decide(s: Session, i: z.infer<typeof Decision>) {
+  const t = await getTask(s.workspace, i.id);
+  if (t.status !== 'needs_approval' || !t.approval) throw new HttpError(409, 'This item has already been decided.');
+  if (i.decision !== 'approved' && !i.note?.trim()) throw new HttpError(400, 'Add a short reason so the team knows what to do.');
+  if (i.assignee && !rosterById[i.assignee]) throw new HttpError(400, 'Unknown employee.');
+  const a = { ...t.approval, decision: i.decision, decidedBy: s.name, decidedAt: new Date().toISOString(), note: i.note };
+  // Claim the decision first, so two clicks can never run the action twice.
+  await setStatus(s.workspace, i.id, 'in_progress', s.name, { from: 'needs_approval', approval: a, assignee: i.assignee, note: `${{ approved: 'Approved', rejected: 'Rejected', changes: 'Changes requested' }[i.decision]}${i.note ? `: ${i.note}` : ''}` });
+  await audit(s.workspace, s.name, `approval.${i.decision}`, `#${t.number} ${t.title}`, { note: i.note });
+  if (i.decision === 'approved' && a.action) {
+    try {
+      const outcome = await updateOrderStatus(s.workspace, a.action.orderId, a.action.slug);
+      await audit(s.workspace, s.name, 'salla.order.status', a.action.orderId, { slug: a.action.slug });
+      await checkOrders(s.workspace);
+      return await setStatus(s.workspace, i.id, 'completed', 'salla', { approval: { ...a, outcome }, evidence: outcome });
+    } catch (e) {
+      const outcome = e instanceof Error ? e.message : 'The action failed.';
+      await setStatus(s.workspace, i.id, 'needs_approval', 'salla', { approval: { ...t.approval, outcome }, note: `Approved, but it did not go through: ${outcome}` });
+      throw new HttpError(502, `Approved, but it did not go through. ${outcome}`);
+    }
+  }
+  if (i.decision === 'rejected') return setStatus(s.workspace, i.id, 'completed', s.name, { evidence: `Rejected: ${i.note}` });
+  return setStatus(s.workspace, i.id, 'assigned', s.name, { note: i.decision === 'approved' ? 'Back to the team to carry out.' : 'Back to the team for changes.' });
+}
+/** The order as our team works on it. Salla is not told: it only learns about status changes, and those are approved. */
+async function ourOrder(s: Session, orderId: string) {
+  const o = await one<{ reference: string; status_name: string }>('select reference, status_name from hq.orders where workspace = $1 and id = $2', [s.workspace, orderId]);
+  if (!o) throw new HttpError(404, 'This order is not in the synchronised records.');
+  return o;
+}
 
 /** Every state change a person can make. Permission, input and audit are enforced in one place. */
 export const ACTIONS = {
@@ -59,41 +91,56 @@ export const ACTIONS = {
   'task.note': action('tasks.write', z.object({ id: uuid, note: text(1000) }), async (s, i) => { const t = await visibleTask(s, i.id); return setStatus(s.workspace, i.id, t.status, s.name, { note: i.note }); }),
   'task.requestApproval': action('tasks.write', z.object({ id: uuid, question: text(500) }), async (s, i) => { await visibleTask(s, i.id); return setStatus(s.workspace, i.id, 'needs_approval', s.name, { note: i.question, approval: { kind: 'decision', question: i.question, requestedBy: s.name } }); }),
   'task.prepare': action('tasks.write', z.object({ id: uuid }), async (s, i) => { await visibleTask(s, i.id); return { text: await runAgentOnTask(s.workspace, i.id, s.name) }; }),
-  'approval.decide': action('approvals.decide', z.object({ id: uuid, decision: z.enum(['approved', 'rejected', 'changes']), note: z.string().max(1000).optional(), assignee: id.optional() }), async (s, i) => {
-    const t = await getTask(s.workspace, i.id);
-    if (t.status !== 'needs_approval' || !t.approval) throw new HttpError(409, 'This item has already been decided.');
-    if (i.decision !== 'approved' && !i.note?.trim()) throw new HttpError(400, 'Add a short reason so the team knows what to do.');
-    if (i.assignee && !rosterById[i.assignee]) throw new HttpError(400, 'Unknown employee.');
-    const a = { ...t.approval, decision: i.decision, decidedBy: s.name, decidedAt: new Date().toISOString(), note: i.note };
-    // Claim the decision first, so two clicks can never run the action twice.
-    await setStatus(s.workspace, i.id, 'in_progress', s.name, { from: 'needs_approval', approval: a, assignee: i.assignee, note: `${{ approved: 'Approved', rejected: 'Rejected', changes: 'Changes requested' }[i.decision]}${i.note ? `: ${i.note}` : ''}` });
-    await audit(s.workspace, s.name, `approval.${i.decision}`, `#${t.number} ${t.title}`, { note: i.note });
-    if (i.decision === 'approved' && a.action) {
-      try {
-        const outcome = await updateOrderStatus(s.workspace, a.action.orderId, a.action.slug);
-        await audit(s.workspace, s.name, 'salla.order.status', a.action.orderId, { slug: a.action.slug });
-        return await setStatus(s.workspace, i.id, 'completed', 'salla', { approval: { ...a, outcome }, evidence: outcome });
-      } catch (e) {
-        const outcome = e instanceof Error ? e.message : 'The action failed.';
-        await setStatus(s.workspace, i.id, 'needs_approval', 'salla', { approval: { ...t.approval, outcome }, note: `Approved, but it did not go through: ${outcome}` });
-        throw new HttpError(502, `Approved, but it did not go through. ${outcome}`);
-      }
+  'approval.decide': action('approvals.decide', Decision, decide),
+  'order.work': action('orders.write', z.object({ orderId: id, assignee: uuid.nullable().optional(), progress: z.number().int().min(0).max(100).optional(), dueAt: z.string().datetime().nullable().optional() }), async (s, i) => {
+    const ws = s.workspace; await ourOrder(s, i.orderId);
+    const who = i.assignee ? await one<{ name: string; role: Role; position: string | null }>('select u.name, u.role, e.id as position from hq.users u left join hq.employees e on e.user_id = u.id and e.workspace = $2 where u.id = $1::uuid and u.active', [i.assignee, ws]) : null;
+    if (i.assignee && !who) throw new HttpError(404, 'This person has no active account.');
+    if (who && !can(who.role, 'orders.write')) throw new HttpError(400, `${who.name}'s role can't work on orders. Change the role in Settings, or choose someone else.`);
+    await q(`insert into hq.order_work as w (workspace, order_id, assignee, assignee_user, progress, due_at, updated_by) values ($1,$2,$3,$4::uuid,coalesce($5::int,0),$6::timestamptz,$7)
+       on conflict (workspace, order_id) do update set assignee = case when $8::boolean then excluded.assignee else w.assignee end, assignee_user = case when $8::boolean then excluded.assignee_user else w.assignee_user end,
+         progress = coalesce($5::int, w.progress), due_at = case when $9::boolean then excluded.due_at else w.due_at end, updated_by = excluded.updated_by, updated_at = now()`,
+      [ws, i.orderId, who?.name ?? null, i.assignee ?? null, i.progress ?? null, i.dueAt ?? null, s.name, i.assignee !== undefined, i.dueAt !== undefined]);
+    // The open tasks about this order follow the person and the date.
+    const tasks = await q<{ id: string; rule: string; status: string; description: string }>(`select id, rule, status, description from hq.tasks where workspace = $1 and entity_type = 'order' and entity_id = $2 and rule in ('order-review','order-work','order-delay') and status <> 'completed'`, [ws, i.orderId]);
+    for (const t of tasks) {
+      if (i.dueAt !== undefined && t.rule === 'order-work') await q('update hq.tasks set due_at = $2::timestamptz where id = $1::uuid', [t.id, i.dueAt]);
+      if (i.assignee !== undefined) await q('update hq.tasks set for_user = $2::uuid, description = $3 where id = $1::uuid', [t.id, i.assignee, t.description.replace(/(Responsible: .*|Nobody is assigned to it yet)(?=\. Value:)/, () => responsible(who?.name))]);
+      const begun = t.rule === 'order-work' && t.status === 'assigned' && (!!i.assignee || (i.progress ?? 0) > 0);
+      if (i.assignee !== undefined || begun) await setStatus(ws, t.id, begun ? 'in_progress' : t.status as 'assigned', s.name, { ...(i.assignee !== undefined ? { assignee: who?.position ?? 'salla' } : {}), note: i.assignee === undefined ? `Progress ${i.progress}%` : who ? `Given to ${who.name}` : 'Nobody is assigned any more' });
     }
-    if (i.decision === 'rejected') return setStatus(s.workspace, i.id, 'completed', s.name, { evidence: `Rejected: ${i.note}` });
-    return setStatus(s.workspace, i.id, 'assigned', s.name, { note: i.decision === 'approved' ? 'Back to the team to carry out.' : 'Back to the team for changes.' });
+    await audit(ws, s.name, 'order.work', i.orderId, { assignee: who?.name ?? i.assignee, progress: i.progress, dueAt: i.dueAt });
+    await publish(ws, 'orders', 'employees');
+    await checkOrders(ws);
   }),
-  'order.requestStatus': action('orders.write', z.object({ orderId: id, slug: z.enum(Object.keys(SALLA_STATUSES) as [string, ...string[]]), reason: text(500) }), async (s, i) => {
-    const o = await one<{ reference: string; status_name: string }>('select reference, status_name from hq.orders where workspace = $1 and id = $2', [s.workspace, i.orderId]);
-    if (!o) throw new HttpError(404, 'This order is not in the synchronised records.');
-    const to = SALLA_STATUSES[i.slug].name;
-    return createTask(s.workspace, { title: `Change order ${o.reference} to ${to}`, description: `Now: ${o.status_name}. Reason: ${i.reason}`, department: 'ecommerce', priority: i.slug === 'canceled' ? 'high' : 'normal', source: 'manual', entity: { type: 'order', id: i.orderId }, actor: s.name, dueAt: new Date(Date.now() + 86_400_000),
+  'order.note': action('orders.write', z.object({ orderId: id, note: text(2000) }), async (s, i) => {
+    await ourOrder(s, i.orderId);
+    await q('insert into hq.order_notes (workspace, order_id, author, body) values ($1,$2,$3,$4)', [s.workspace, i.orderId, s.name, i.note]);
+    await audit(s.workspace, s.name, 'order.note', i.orderId);
+    await publish(s.workspace, 'orders');
+  }),
+  /** Asks for an approval. Someone who may approve can start or complete an order at once; the decision is recorded all the same. */
+  'order.requestStatus': action('orders.write', z.object({ orderId: id, slug: z.enum(REQUESTABLE), reason: text(500), now: z.boolean().default(false) }), async (s, i) => {
+    const o = await ourOrder(s, i.orderId), to = SALLA_STATUSES[i.slug].name;
+    if (i.now && !can(s.role, 'approvals.decide')) throw new HttpError(403, 'This change needs an approval. Ask for it instead.');
+    if (i.now && i.slug !== 'in_progress' && i.slug !== 'completed') throw new HttpError(400, 'Cancelling, refunding or reopening an order always goes through an approval.');
+    const waiting = await one<{ id: string }>(`select id from hq.tasks where workspace = $1 and entity_type = 'order' and entity_id = $2 and status = 'needs_approval' and approval->'action'->>'slug' = $3`, [s.workspace, i.orderId, i.slug]);
+    if (waiting && !i.now) throw new HttpError(409, 'This change is already waiting for an approval.');
+    const t = waiting ?? await createTask(s.workspace, { title: `Change order ${o.reference} to ${to}`, description: `Now: ${o.status_name}. Reason: ${i.reason}`, department: 'ecommerce', priority: i.slug === 'canceled' ? 'high' : 'normal', source: 'manual', entity: { type: 'order', id: i.orderId }, actor: s.name, dueAt: new Date(Date.now() + 86_400_000),
       approval: { kind: 'order_action', requestedBy: s.name, question: `Change order ${o.reference} from ${o.status_name} to ${to} in Salla?`, action: { type: 'order.status', orderId: i.orderId, slug: i.slug } } });
+    return i.now ? decide(s, { id: t!.id, decision: 'approved' }) : t;
   }),
   'whatsapp.send': action('whatsapp.reply', z.object({ conversationId: id, text: text(4000) }), async (s, i) => {
     await sendReply(s.workspace, i.conversationId, i.text, s.name);
     await q('update hq.conversations set assigned_to = coalesce(assigned_to, $3) where workspace = $1 and id = $2', [s.workspace, i.conversationId, s.name]);
     await audit(s.workspace, s.name, 'whatsapp.reply', i.conversationId);
     await checkConversations(s.workspace);
+  }),
+  /** Our own marker, shared by the team. The customer is not shown that the message was read. */
+  'whatsapp.read': action('whatsapp.read', z.object({ conversationId: id }), async (s, i) => {
+    if (!(await one('select 1 from hq.conversations where workspace = $1 and id = $2', [s.workspace, i.conversationId]))) throw new HttpError(404, 'This conversation no longer exists.');
+    const r = await q('update hq.messages set unread = false where workspace = $1 and conversation_id = $2 and unread returning id', [s.workspace, i.conversationId]);
+    if (r.length) await publish(s.workspace, 'whatsapp');
   }),
   'whatsapp.templates': action('whatsapp.reply', z.object({}), (s) => listTemplates(s.workspace)),
   'whatsapp.sendTemplate': action('whatsapp.reply', z.object({ conversationId: id, name: text(600), language: text(20), values: z.record(z.string(), z.string().max(1000)) }), async (s, i) => {
@@ -113,7 +160,7 @@ export const ACTIONS = {
     await publish(s.workspace, 'whatsapp');
     await checkConversations(s.workspace);
   }),
-  'expense.add': action('finance.write', z.object({ category: z.enum(['cost_of_goods', 'marketing', 'shipping', 'salaries', 'rent', 'software', 'other']), amount: z.number().positive().max(1e9), note: z.string().max(300).default(''), spentOn: z.string().date() }), async (s, i) => {
+  'expense.add': action('finance.write', z.object({ category: z.enum(['cost_of_goods', 'marketing', 'payment_fees', 'salaries', 'rent', 'software', 'other']), amount: z.number().positive().max(1e9), note: z.string().max(300).default(''), spentOn: z.string().date() }), async (s, i) => {
     await q('insert into hq.expenses (workspace, category, amount, note, spent_on, created_by) values ($1,$2,$3::numeric,$4,$5::date,$6)', [s.workspace, i.category, i.amount, i.note, i.spentOn, s.name]);
     await audit(s.workspace, s.name, 'expense.add', i.category, { amount: i.amount });
     await publish(s.workspace, 'finance');

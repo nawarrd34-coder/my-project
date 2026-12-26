@@ -211,4 +211,39 @@ update hq.meetings m set status = 'done', ended_at = now() where status = 'runni
 create unique index meetings_one_running on hq.meetings (workspace) where status = 'running';
 `,
   },
+  {
+    id: '005_digital_orders',
+    sql: `
+-- Digital products are never shipped. "Completed" in Salla means paid for and delivered to the customer.
+update hq.orders set stage = 'completed' where stage in ('ready', 'shipped');
+alter table hq.orders
+  add column notes text,                  -- what the customer or the store wrote on the order
+  add column paid numeric(14,2),          -- money received, as Salla states it. Empty: Salla has not said.
+  add column admin_url text,
+  add column started_at timestamptz, add column completed_at timestamptz, -- empty when nothing tells us
+  add column detail_slug text,             -- the status for which the order's details and history were read
+  add column money_changed_at timestamptz; -- cancelled or refunded after we first saw it: written reports that count it are out of date
+-- Our own record of the work. Salla does not know about it.
+create table hq.order_work (
+  workspace text not null, order_id text not null, assignee text, assignee_user uuid references hq.users(id) on delete set null,
+  progress int not null default 0 check (progress between 0 and 100), due_at timestamptz, updated_by text, updated_at timestamptz not null default now(),
+  primary key (workspace, order_id), foreign key (workspace, order_id) references hq.orders (workspace, id) on delete cascade
+);
+create index on hq.order_work (assignee_user);
+create table hq.order_notes (
+  id bigint generated always as identity primary key, workspace text not null, order_id text not null, author text not null, body text not null, at timestamptz not null default now(),
+  foreign key (workspace, order_id) references hq.orders (workspace, id) on delete cascade
+);
+create index on hq.order_notes (workspace, order_id, at);
+alter table hq.tasks add column for_user uuid references hq.users(id) on delete set null;
+create index on hq.tasks (for_user);
+-- Nobody on our team has opened or answered it yet. Everything received before this column existed counts as read.
+alter table hq.messages add column unread boolean not null default false;
+create index on hq.messages (workspace, conversation_id) where unread;
+alter table hq.order_work enable row level security;
+alter table hq.order_notes enable row level security;
+-- Payments were not stored before: read the store's history again.
+update hq.integrations set cursor = '{}' where provider = 'salla';
+`,
+  },
 ];

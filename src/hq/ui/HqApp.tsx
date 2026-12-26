@@ -1,6 +1,6 @@
 'use client';
 import { usePathname, useSearchParams } from 'next/navigation';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { can as roleCan } from '../core/permissions';
 import type { HqScene } from '../scene/HqScene';
 import { ROOMS, type Region } from '../scene/world';
@@ -8,15 +8,17 @@ import type { RoomId } from '../types';
 import { ago, compact, date, getJson, HqContext, num, pct, time, useHq as useCtx, type Hq, type HqState, type Toast } from './client';
 import { Btn, Delta, Icon, Tag, type IconName } from './kit';
 import { MeetingsView, ReportsView } from './meetings';
-import { CentralOffice, CreativeOffice, FinanceOffice, ItOffice, SallaOffice, SocialOffice, WhatsappOffice } from './offices';
+import { CentralOffice, CreativeOffice, FinanceOffice, ItOffice, SocialOffice } from './offices';
+import { SallaOffice } from './salla';
+import { WhatsappOffice } from './whatsapp';
 import { NOTIFY_KEY, SettingsView } from './settings';
 import { TasksView } from './tasks';
 import { STATE, TeamView } from './team';
 
 /** Every address below /hq: which room the camera goes to, and what opens beside it. */
-const VIEWS: Record<string, { title: string; room: RoomId; wide?: boolean; icon: IconName; Body: () => React.ReactNode }> = {
-  creative: { title: 'Creative Studio', room: 'creative', icon: 'creative', Body: CreativeOffice }, social: { title: 'Social Media HQ', room: 'social', icon: 'social', Body: SocialOffice }, salla: { title: 'Salla HQ', room: 'salla', icon: 'salla', Body: SallaOffice },
-  it: { title: 'IT & Development', room: 'it', icon: 'it', Body: ItOffice }, central: { title: 'Central HQ', room: 'central', icon: 'central', Body: CentralOffice }, whatsapp: { title: 'WhatsApp Support', room: 'whatsapp', icon: 'whatsapp', Body: WhatsappOffice },
+const VIEWS: Record<string, { title: string; room: RoomId; wide?: boolean; office?: boolean; icon: IconName; Body: () => React.ReactNode }> = {
+  creative: { title: 'Creative Studio', room: 'creative', icon: 'creative', Body: CreativeOffice }, social: { title: 'Social Media HQ', room: 'social', icon: 'social', Body: SocialOffice }, salla: { title: 'Salla HQ', room: 'salla', office: true, icon: 'salla', Body: SallaOffice },
+  it: { title: 'IT & Development', room: 'it', icon: 'it', Body: ItOffice }, central: { title: 'Central HQ', room: 'central', icon: 'central', Body: CentralOffice }, whatsapp: { title: 'WhatsApp HQ', room: 'whatsapp', office: true, icon: 'whatsapp', Body: WhatsappOffice },
   finance: { title: 'Finance HQ', room: 'finance', icon: 'finance', Body: FinanceOffice }, operations: { title: 'Operations', room: 'operations', icon: 'operations', wide: true, Body: TasksView }, tasks: { title: 'Tasks', room: 'operations', wide: true, icon: 'tasks', Body: TasksView },
   meetings: { title: 'Meeting Room', room: 'meeting', icon: 'meeting', Body: MeetingsView }, team: { title: 'Team', room: 'lobby', icon: 'team', Body: TeamView }, reports: { title: 'Reports', room: 'central', wide: true, icon: 'reports', Body: ReportsView }, settings: { title: 'Settings', room: 'it', wide: true, icon: 'settings', Body: SettingsView },
 };
@@ -52,6 +54,15 @@ export function HqApp({ initial }: { initial: HqState }) {
     return () => { es.close(); clearTimeout(t); clearInterval(every); };
   }, [refresh]);
 
+  // A late order is told to the person who is responsible for it, once per device.
+  useEffect(() => {
+    const key = 'hq-told', told = new Set<string>(JSON.parse(localStorage.getItem(key) ?? '[]')), fresh = state.alerts.filter((a) => a.mine && !told.has(a.id));
+    if (!fresh.length) return;
+    localStorage.setItem(key, JSON.stringify([...told, ...fresh.map((a) => a.id)].slice(-200)));
+    for (const a of fresh.slice(0, 3)) toast('info', a.title, `tasks/${a.id}`);
+    if (document.hidden && 'Notification' in window && Notification.permission === 'granted' && localStorage.getItem(NOTIFY_KEY) === '1') new Notification('YouthStudio HQ', { body: fresh.length === 1 ? fresh[0].title : `${fresh.length} of your orders are late`, icon: '/brand/youth-studio-mark.png', tag: 'hq-late' });
+  }, [state.alerts, toast]);
+
   // Tell people about new decisions and urgent work.
   const seen = useRef(new Set(initial.pending.map((p) => p.id)));
   useEffect(() => {
@@ -70,12 +81,22 @@ export function HqApp({ initial }: { initial: HqState }) {
   const hq: Hq = { state, live, path, query: search as never as URLSearchParams, go, act, toast, on, refresh, can: (p) => roleCan(state.user.role, p) };
   // Panels show times relative to now, which the server cannot know for this moment.
   const [mounted, setMounted] = useState(false); useEffect(() => setMounted(true), []);
+  // Walking in: from the building the camera first goes into the room, then its workspace opens beside it.
+  const [entering, setEntering] = useState(false), before = useRef(view);
+  useLayoutEffect(() => {
+    const from = before.current; before.current = view;
+    if (from || !view || !ROOMS.some((r) => r.view === path[0]) || matchMedia('(prefers-reduced-motion: reduce)').matches) { setEntering(false); return; }
+    setEntering(true); const t = setTimeout(() => setEntering(false), 1050);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [view]);
   const Body = view?.Body, panel = useRef<HTMLDivElement>(null);
-  useEffect(() => { panel.current?.focus({ preventScroll: true }); panel.current?.querySelector('.hq-body')?.scrollTo(0, 0); }, [pathname]);
+  useEffect(() => { panel.current?.focus({ preventScroll: true }); panel.current?.querySelector('.hq-body')?.scrollTo(0, 0); }, [pathname, entering]);
   return (
     <HqContext.Provider value={hq}>
-      <div className={`hq ${view ? (view.wide ? 'has-wide' : 'has-side') : 'is-home'}`} dir="ltr" lang="en">
-        <Office view={view?.room ?? null} wide={!!view?.wide} />
+      <div className={`hq ${view ? entering ? 'is-entering' : view.wide ? 'has-wide' : `has-side ${view.office ? 'has-office' : ''}` : 'is-home'}`} dir="ltr" lang="en">
+        <Office view={view?.room ?? null} wide={!!view?.wide} office={!!view?.office} entering={entering} />
+        {entering && view && <Sign view={view} />}
         <nav className="hq-nav" aria-label="Headquarters">
           {NAV.map(([id, label, icon]) => { const n = id === 'tasks' ? state.counts.approvals || state.counts.open : 0; return <button key={id} type="button" aria-current={(path[0] ?? '') === id ? 'page' : undefined} onClick={() => go(id)}><Icon n={icon} s={25} /><span>{label}</span>{n > 0 && <em aria-label={state.counts.approvals ? `${n} waiting for approval` : `${n} open`} className={state.counts.approvals ? '' : 'calm'}>{n > 99 ? '99+' : n}</em>}</button>; })}
         </nav>
@@ -84,8 +105,8 @@ export function HqApp({ initial }: { initial: HqState }) {
         <Top lost={lost} />
         {state.workspace === 'demo' && <DemoBar key={pathname} />}
         {!view && <><QuickStats />{mounted && <Pending />}</>}
-        {view && Body && <aside className={`hq-panel ${view.wide ? 'wide' : ''}`} aria-label={view.title} tabIndex={-1} ref={panel}>
-          <header><button type="button" className="hq-back" onClick={() => go('')} aria-label="Back to the building"><Icon n="back" /></button><Icon n={view.icon} s={22} /><h2>{view.title}</h2>{state.workspace === 'demo' && <span className="hq-tag warn hq-demo-tag">Demo data</span>}<button type="button" className="hq-back" onClick={() => go('')} aria-label="Close"><Icon n="close" /></button></header>
+        {view && Body && !entering && <aside className={`hq-panel ${view.wide ? 'wide' : ''} ${view.office ? 'office' : ''}`} aria-label={view.title} tabIndex={-1} ref={panel}>
+          <header><button type="button" className="hq-back out" onClick={() => go('')}><Icon n="back" /><span>Headquarters</span></button><Icon n={view.icon} s={22} /><h2>{view.title}</h2>{state.workspace === 'demo' && <span className="hq-tag warn hq-demo-tag">Demo data</span>}<button type="button" className="hq-back" onClick={() => go('')} aria-label="Close"><Icon n="close" /></button></header>
           <div className="hq-body">{mounted && <Body key={path[0]} />}</div>
         </aside>}
         <div className="hq-toasts" role="status" aria-live="polite">{toasts.map((t) => <div key={t.id} className={t.kind}><Icon n={t.kind === 'ok' ? 'ok' : t.kind === 'error' ? 'alert' : 'bell'} /><span dir="auto">{t.text}</span>{t.to && <button type="button" className="hq-link" onClick={() => go(t.to!)}>Open</button>}<button type="button" aria-label="Dismiss" onClick={() => setToasts((x) => x.filter((y) => y.id !== t.id))}><Icon n="close" s={15} /></button></div>)}</div>
@@ -94,18 +115,24 @@ export function HqApp({ initial }: { initial: HqState }) {
   );
 }
 
+/** The name on the door, with what is waiting inside. */
+function Sign({ view }: { view: { title: string; room: RoomId; icon: IconName } }) {
+  const { state: { counts: c } } = useCtx(), n = view.room === 'whatsapp' ? c.unanswered : view.room === 'salla' ? c.delayed : null;
+  return <div className="hq-sign" role="status"><Icon n={view.icon} s={30} className={`c-${view.room}`} /><b>{view.title}</b>{n ? <span>{view.room === 'whatsapp' ? `${n} ${n === 1 ? 'customer is' : 'customers are'} waiting` : `${n} ${n === 1 ? 'order is' : 'orders are'} late`}</span> : null}</div>;
+}
 /** The live building, with real buttons laid over the canvas for rooms and people. */
-function Office({ view, wide }: { view: RoomId | null; wide: boolean }) {
+function Office({ view, wide, office, entering }: { view: RoomId | null; wide: boolean; office: boolean; entering: boolean }) {
   const { state, go, path, can } = useCtx(), host = useRef<HTMLDivElement>(null), scene = useRef<HqScene | null>(null), [failed, setFailed] = useState(false), [loading, setLoading] = useState(true);
   const labels = useRef(new Map<string, HTMLElement>()), [hover, setHover] = useState<RoomId | null>(null), [said, setSaid] = useState<Record<string, string>>({}), [dark, setDark] = useState(false), goRef = useRef(go); goRef.current = go;
   const open = useCallback((id: RoomId) => goRef.current(ROOMS.find((r) => r.id === id)!.view), []);
   const region = useCallback((): Region => {
     const w = host.current!.clientWidth, h = host.current!.clientHeight, phone = w < 760, side = phone ? 0 : 92;
+    if (entering) return { left: side, top: 0, width: w - side, height: h };
     if (phone) return view ? { left: 0, top: 56, width: w, height: Math.max(150, h * 0.34 - 56) } : { left: 0, top: 56, width: w, height: h - 56 - 210 };
-    const panel = view ? (wide ? Math.min(1080, w - side - 40) : Math.min(640, w * 0.5)) : 0;
+    const panel = view ? (wide ? Math.min(1080, w - side - 40) : office ? Math.min(900, w * 0.6) : Math.min(640, w * 0.5)) : 0;
     if (wide && view) return { left: side, top: 0, width: Math.max(150, w - side - panel - 14), height: h, fill: true };
     return { left: side, top: view ? 70 : 0, width: Math.max(260, w - side - panel - (view ? 16 : 0)), height: h - (view ? 90 : 0) };
-  }, [view, wide]);
+  }, [view, wide, office, entering]);
   const regionRef = useRef(region); regionRef.current = region;
 
   useEffect(() => {
@@ -144,7 +171,7 @@ function Office({ view, wide }: { view: RoomId | null; wide: boolean }) {
       <div ref={host} className="hq-canvas" />
       <div className={`hq-labels ${loading || failed ? 'flat' : ''}`}>
         {ROOMS.map((r) => { const h = hint(r.id); return <button key={r.id} type="button" aria-label={h ? `${r.label}, ${h.n} ${h.means}` : undefined} ref={keep(r.id)} className={`hq-room ${hover === r.id ? 'over' : ''} ${view === r.id ? 'on' : ''}`} onClick={() => open(r.id)} onPointerEnter={() => setHover(r.id)} onPointerLeave={() => setHover(null)} tabIndex={view ? -1 : 0}><Icon n={ROOM_ICON[r.id]} s={17} className={`c-${r.id}`} />{r.label}{h && <em className={h.tone}>{h.n}</em>}</button>; })}
-        {!loading && !failed && state.employees.map((e) => <button key={e.id} type="button" ref={keep(`p-${e.id}`)} className={`hq-person ${path[0] === 'team' && path[1] === e.id ? 'on' : ''}`} onClick={() => { scene.current?.greet(e.id); go(`team/${e.id}`); }} aria-label={`${e.name}, ${STATE[e.state]}`} tabIndex={view ? -1 : 0}>{said[e.id] ? <i className="hq-say" aria-hidden>{said[e.id]}</i> : e.state === 'needs_approval' && can('approvals.decide') && <i className="hq-say ask" aria-hidden><b>{e.name}</b> needs you</i>}<span><b>{e.name}</b>{STATE[e.state]}</span></button>)}
+        {!loading && !failed && state.employees.map((e) => <button key={e.id} type="button" ref={keep(`p-${e.id}`)} className={`hq-person ${path[0] === 'team' && path[1] === e.id ? 'on' : ''}`} onClick={() => { scene.current?.greet(e.id); go(`team/${e.id}`); }} aria-label={`${e.name}, ${STATE[e.state]}${e.activity ? `. ${e.activity.text}` : ''}`} tabIndex={view ? -1 : 0}>{said[e.id] ? <i className="hq-say" aria-hidden>{said[e.id]}</i> : e.state === 'needs_approval' && can('approvals.decide') && view !== e.room ? <i className="hq-say ask" aria-hidden><b>{e.name}</b> needs you</i> : e.activity && view === e.room && <i className={`hq-say act a-${e.activity.kind}`} aria-hidden>{e.activity.label}</i>}<span><b>{e.name}</b>{STATE[e.state]}{e.activity && <small>{e.activity.text}</small>}</span></button>)}
       </div>
       {loading && <p className="hq-loading">Opening the building…</p>}
       {failed && <p className="hq-loading">The building could not be drawn in this browser. Every office still opens from the list.</p>}

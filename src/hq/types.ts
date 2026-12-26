@@ -11,8 +11,11 @@ export type TaskStatus = 'detected' | 'assigned' | 'in_progress' | 'needs_approv
 export type Priority = 'low' | 'normal' | 'high' | 'urgent';
 export type EmployeeState = 'working' | 'available' | 'needs_approval' | 'blocked' | 'in_meeting' | 'offline';
 
-export type OrderStage = 'awaiting_payment' | 'new' | 'in_progress' | 'ready' | 'shipped' | 'completed' | 'cancelled' | 'refunded';
-export const STAGES: OrderStage[] = ['awaiting_payment', 'new', 'in_progress', 'ready', 'shipped', 'completed', 'cancelled', 'refunded'];
+/** YouthStudio sells digital products: an order is reviewed, carried out and completed. Nothing is packed or shipped. `new` is Salla's "under review". */
+export type OrderStage = 'awaiting_payment' | 'new' | 'in_progress' | 'completed' | 'cancelled' | 'refunded';
+export const STAGES: OrderStage[] = ['awaiting_payment', 'new', 'in_progress', 'completed', 'cancelled', 'refunded'];
+/** What Salla has told us about the money of an order. `unknown`: it has not said yet. */
+export type PaymentState = 'paid' | 'partly_paid' | 'unpaid' | 'refunded' | 'partly_refunded' | 'unknown';
 
 export type Role = 'owner' | 'manager' | 'ecommerce' | 'support' | 'social' | 'finance' | 'operations' | 'it';
 export type Permission =
@@ -44,6 +47,8 @@ export interface Task {
   id: string; number: number; title: string; description: string; department: Department;
   assignee: string | null; priority: Priority; status: TaskStatus; source: string; rule: string | null;
   entity_type: string | null; entity_id: string | null; approval: Approval | null;
+  /** The person who has to act, when it is someone with an account. `assignee` is the position in the building. */
+  for_user: string | null;
   due_at: string | null; evidence: string | null; created_at: string; updated_at: string;
   started_at: string | null; completed_at: string | null;
 }

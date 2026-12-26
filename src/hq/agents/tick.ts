@@ -7,7 +7,7 @@ import { getIntegration, readTokens } from '../integrations/store';
 import { syncTiktok } from '../integrations/tiktok';
 import { retryDue } from '../integrations/webhooks';
 import { saveMedia, testWhatsapp } from '../integrations/whatsapp';
-import { dueReports } from '../reports/report';
+import { correctReports, dueReports } from '../reports/report';
 import type { Workspace } from '../types';
 import { runAllRules } from './rules';
 
@@ -39,7 +39,7 @@ export async function tick(ws: Workspace, force = false): Promise<string[]> {
   }
   await runAllRules(ws);
   did.push('ran agent checks');
-  if (await one(`select 1 from hq.integrations where workspace = $1 and (connected_at is not null or last_sync_at is not null) limit 1`, [ws])) await dueReports(ws);
+  if (await one(`select 1 from hq.integrations where workspace = $1 and (connected_at is not null or last_sync_at is not null) limit 1`, [ws])) { await dueReports(ws); await correctReports(ws); }
   const ended = await q(`update hq.meetings set status = 'done', ended_at = now() where workspace = $1 and status = 'running' and started_at < now() - interval '30 minutes' returning id`, [ws]);
   if (ended.length) await publish(ws, 'meetings', 'employees');
   await q(`delete from hq.realtime where at < now() - interval '1 hour'`);

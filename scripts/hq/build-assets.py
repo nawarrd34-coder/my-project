@@ -70,12 +70,26 @@ SHEET = {
     'hr': dict(stand=(1306, 1388, *R1)),
     'pm': dict(stand=(1414, 1494, *R1)),
     'salla': dict(stand=(38, 108, *R4), walk1=(140, 212, *R4), walk2=(232, 300, *R4)),
+    'care': dict(stand=(972, 1030, *R4), walk1=(1064, 1122, *R4), walk2=(1142, 1202, *R4)),
+    'orders': dict(stand=(1082, 1144, *R3), walk1=(1178, 1254, *R3), walk2=(1278, 1346, *R3)),
 }
+
+
+def mint(im):
+    """The sheet has one young man in a hoodie; the second one wears it in the green of the Salla sign."""
+    a = np.array(im.convert('RGBA')); h = np.array(im.convert('RGB').convert('HSV'))
+    m = (h[..., 0] > 178) & (h[..., 0] < 205) & (h[..., 1] > 95)
+    h[..., 0][m] = 112; h[..., 1][m] = (h[..., 1][m] * .82).astype('uint8')
+    rgb = np.array(Image.fromarray(h, 'HSV').convert('RGB')); a[..., :3][m] = rgb[m]
+    return Image.fromarray(a, 'RGBA')
+
+
 H = 78  # world height of a standing employee, matched to the overview sheet
 frames = {}
 for cid, poses in SHEET.items():
     for pose, (x0, x1, y0, y1) in poses.items():
         cut = cutout(chars, (x0, y0, x1, y1))
+        if cid == 'orders': cut = mint(cut)
         frames[f'{cid}/{pose}'] = shrink(cut, H if pose != 'cheer' else H + 5)
         if pose == 'stand':
             cut.save(os.path.join(OUT, 'people', f'{cid}.png'))
@@ -89,6 +103,7 @@ BACK = {
     'it': ('short', (30, 26, 34), (32, 29, 40)), 'support': ('hijab', (32, 29, 42), (124, 74, 200)),
     'hr': ('long', (74, 42, 36), (164, 118, 214)), 'pm': ('short', (46, 34, 38), (40, 38, 54)),
     'salla': ('shemagh', (236, 226, 232), (232, 228, 238)),
+    'care': ('hijab', (32, 29, 42), (150, 104, 216)), 'orders': ('short', (38, 30, 38), (54, 150, 122)),
 }
 SKIN = (232, 172, 140)
 
@@ -121,7 +136,7 @@ def back(cid, arm):
         d.rounded_rectangle((8, 2, 27, 29), 9, fill=head, outline=K)
         d.arc((10, 4, 25, 18), 200, 320, fill=tone(head, 1.8))
         d.line((13, 22, 17, 28), fill=tone(head, 1.5))
-        if cid == 'support':
+        if cid in ('support', 'care'):
             d.arc((6, 1, 29, 24), 180, 360, fill=(140, 92, 214), width=2)
             for x in (5, 26): d.rounded_rectangle((x, 10, x + 4, 19), 2, fill=(140, 92, 214), outline=K)
     else:  # shemagh: white cloth, red check, black agal

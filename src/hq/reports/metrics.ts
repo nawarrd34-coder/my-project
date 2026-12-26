@@ -8,14 +8,16 @@ import type { Workspace } from '../types';
  *  orders          created in the period
  *  sales           total of those orders, excluding unpaid and cancelled ones
  *  refunds         of the period's orders: the whole total when returned or being returned, otherwise the part paid back
- *  net revenue     sales minus refunds
+ *  revenue         sales minus refunds
+ *  collected       what customers have paid on the period's orders, as Salla states it. Orders it says nothing about are counted apart
+ *  net profit      revenue minus every expense recorded for the period. An estimate: it knows only the expenses someone wrote down
  *  response time   length of customer turns that started in the period and were answered
  *  response rate   answered turns / all turns that started in the period
  */
 export interface Metrics {
   /** When our records start, if that is after the start of this period: the totals then miss part of it. */
   startsLate: { salla: string | null; whatsapp: string | null };
-  orders: { total: number; sales: number; refunds: number; revenue: number; average: number | null; paid: number; cancelled: number; refunded: number };
+  orders: { total: number; sales: number; refunds: number; revenue: number; average: number | null; paid: number; cancelled: number; refunded: number; collected: number; unconfirmed: number };
   whatsapp: { incoming: number; outgoing: number; conversations: number; turns: number; answered: number; rate: number | null; avgSeconds: number | null; medianSeconds: number | null; firstSeconds: number | null };
   tiktok: { views: number | null; followers: number | null; followerGain: number | null; published: number; viewsFrom: string | null };
   tasks: { created: number; completed: number };
@@ -51,6 +53,7 @@ export async function metrics(ws: Workspace, from: Date, to: Date): Promise<Metr
         count(*) filter (where stage not in ('awaiting_payment','cancelled'))::int as paid,
         coalesce(sum(total) filter (where stage not in ('awaiting_payment','cancelled')),0)::float8 as sales,
         coalesce(sum(case when stage = 'refunded' then total when stage not in ('awaiting_payment','cancelled') then least(refunded, total) else 0 end),0)::float8 as refunds,
+        coalesce(sum(paid),0)::float8 as collected, count(*) filter (where paid is null and stage not in ('awaiting_payment','cancelled'))::int as unconfirmed,
         count(*) filter (where stage = 'cancelled')::int as cancelled, count(*) filter (where stage = 'refunded')::int as refunded
        from hq.orders where workspace = $1 and created_at >= $2::timestamptz and created_at < $3::timestamptz`, p),
     one<Record<string, number>>(
@@ -82,12 +85,12 @@ export async function metrics(ws: Workspace, from: Date, to: Date): Promise<Metr
   const late = (d: Date | null) => (d && d > from ? d.toISOString() : null);
   return {
     startsLate: { salla: late(cover.salla), whatsapp: late(cover.whatsapp) },
-    orders: { total: o!.total, paid: o!.paid, sales: o!.sales, refunds: o!.refunds, revenue, average: o!.paid ? o!.sales / o!.paid : null, cancelled: o!.cancelled, refunded: o!.refunded },
+    orders: { total: o!.total, paid: o!.paid, sales: o!.sales, refunds: o!.refunds, revenue, average: o!.paid ? o!.sales / o!.paid : null, cancelled: o!.cancelled, refunded: o!.refunded, collected: o!.collected, unconfirmed: o!.unconfirmed },
     whatsapp: { incoming: m!.incoming, outgoing: m!.outgoing, conversations: m!.conversations, turns: t!.turns!, answered: t!.answered!, rate: t!.turns ? t!.answered! / t!.turns : null, avgSeconds: t!.avg, medianSeconds: t!.median, firstSeconds: t!.first },
     tiktok: { views: diff('views'), followers: z?.followers ?? null, followerGain: diff('followers'), published: vids!.n, viewsFrom: a?.day ?? null },
     tasks: { created: tk!.created, completed: tk!.completed },
-    // Profit needs the cost of what was sold. Without it there is no honest number to show.
-    finance: { expenses: ex!.all, marketing: ex!.marketing, costOfGoods: ex!.cogs, entries: ex!.entries, estimatedProfit: ex!.cogs > 0 ? revenue - ex!.all : null },
+    // Sales alone are not profit. Without a single recorded expense, or without orders, there is no honest number to show.
+    finance: { expenses: ex!.all, marketing: ex!.marketing, costOfGoods: ex!.cogs, entries: ex!.entries, estimatedProfit: ex!.entries > 0 && cover.salla ? revenue - ex!.all : null },
   };
 }
 

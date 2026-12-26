@@ -12,6 +12,7 @@ if (process.env.HQ_TEST_DATABASE_URL) process.env.DATABASE_URL = process.env.HQ_
 /* ---- stand-ins for the three platforms, following their documented responses ---- */
 const fake = {
   orders: new Map<string, Record<string, unknown>>(), salla: { access: 'a1', refresh: 'r1', n: 1, refreshes: 0, reuse: 0, limitOnce: false, store: { id: 777, name: 'Test store' }, storeInfo: true, writes: [] as { path: string; body: string }[] },
+  histories: new Map<string, { status: string; at: Date }[]>(), stuck: false, // stuck: Salla accepts a status change and does not carry it out
   sent: [] as Record<string, unknown>[], tiktokScopes: 'user.info.basic,video.list', tiktokUser: 'youth', onOrders: null as null | (() => Promise<void>), next: '', windows: [] as string[],
   templates: [] as Record<string, unknown>[], subscribed: false, number: {} as Record<string, unknown>, synced: [] as string[], media: new Map<string, { bytes: Buffer; mime: string; size?: number }>(),
   claude: { mode: 'ok' as 'ok' | 'bad key' | 'refusal', asked: [] as { system: string; messages: { content: unknown }[]; model: string }[] },
@@ -49,7 +50,9 @@ const server = createServer(async (req, res) => {
     const pr = /^\/products\/(\d+)$/.exec(path);
     if (pr) return pr[1] === '5' ? json(200, { data: { id: 5, name: 'Cap', sku: 'C', price: { amount: 95, currency: 'SAR' }, quantity: 40, status: 'sale' } }) : json(404, { error: { message: 'not found' } });
     const st = /^\/orders\/(\d+)\/status$/.exec(path);
-    if (st && req.method === 'POST') { fake.salla.writes.push({ path, body: text }); const o = fake.orders.get(st[1])!; o.status = { slug: JSON.parse(text).slug, name: JSON.parse(text).slug }; return json(201, { data: {} }); }
+    if (st && req.method === 'POST') { fake.salla.writes.push({ path, body: text }); const o = fake.orders.get(st[1])!; if (!fake.stuck) o.status = { slug: JSON.parse(text).slug, name: JSON.parse(text).slug }; return json(201, { data: {} }); }
+    const hist = /^\/orders\/(\d+)\/histories$/.exec(path);
+    if (hist) return json(200, { data: (fake.histories.get(hist[1]) ?? []).map((h, i) => ({ id: i, status: h.status, note: '', created_at: sallaTime(h.at) })), pagination: { currentPage: 1, totalPages: 1 } });
     const one = /^\/orders\/(\d+)$/.exec(path);
     if (one) return fake.orders.has(one[1]) ? json(200, { data: fake.orders.get(one[1]) }) : json(404, { error: { message: 'not found' } });
   }
@@ -281,13 +284,13 @@ test('integration failure opens one incident and closes it on recovery', async (
   assert.deepEqual(t.map((x) => x.status), ['completed']);
 });
 
-test('report totals match the orders; profit needs cost data', async () => {
+test('report totals match the orders; profit needs recorded expenses', async () => {
   const from = new Date(Date.now() - 100 * 3600_000), to = new Date();
   const [want] = await m.db.q<{ n: number; s: number }>(`select count(*)::int as n, sum(total)::float8 as s from hq.orders where stage not in ('cancelled','awaiting_payment')`);
   const a = await m.metrics.metrics('live', from, to);
   assert.deepEqual([a.orders.paid, a.orders.sales], [want.n, want.s]); assert.equal(a.finance.estimatedProfit, null);
   await act('expense.add', { category: 'marketing', amount: 100, spentOn: m.time.dayKey(to) });
-  assert.equal((await m.metrics.metrics('live', from, to)).finance.estimatedProfit, null);
+  assert.equal((await m.metrics.metrics('live', from, to)).finance.estimatedProfit, want.s - a.orders.refunds - 100);
   await act('expense.add', { category: 'cost_of_goods', amount: 1000, spentOn: m.time.dayKey(to) });
   assert.equal((await m.metrics.metrics('live', from, to)).finance.estimatedProfit, want.s - a.orders.refunds - 1100);
 });
@@ -372,12 +375,12 @@ test('Salla: every documented status has a stage, unpaid orders are not sales, a
 
 test('Salla webhooks: a late delivery cannot undo a newer change; partial refunds and token dates are read', async () => {
   const say = (d: Date) => d.toString();
-  fake.orders.set('210', order(210, 'shipped', 5));
-  await deliver('salla', { event: 'order.updated', merchant: 777, created_at: say(new Date()), data: order(210, 'shipped', 5) });
+  fake.orders.set('210', order(210, 'completed', 5));
+  await deliver('salla', { event: 'order.updated', merchant: 777, created_at: say(new Date()), data: order(210, 'completed', 5) });
   await deliver('salla', { event: 'order.created', merchant: 777, created_at: say(ago(5)), data: order(210, 'under_review', 5) });
-  assert.equal((await row<{ stage: string }>(`select stage from hq.orders where id = '210'`)).stage, 'shipped');
+  assert.equal((await row<{ stage: string }>(`select stage from hq.orders where id = '210'`)).stage, 'completed');
   await m.salla.upsertOrder('live', m.salla.parseOrder(order(210, 'under_review', 5))!, undefined, undefined, ago(4));
-  assert.equal((await row<{ stage: string }>(`select stage from hq.orders where id = '210'`)).stage, 'shipped');
+  assert.equal((await row<{ stage: string }>(`select stage from hq.orders where id = '210'`)).stage, 'completed');
   const before = (await m.metrics.metrics('live', ago(24), new Date())).orders;
   fake.orders.set('210', { ...order(210, 'delivered', 5), payment_actions: { refund_action: { has_refund_amount: true, refund_amount: { amount: 30, currency: 'SAR' } } } });
   await deliver('salla', { event: 'order.refunded', merchant: 777, created_at: say(ago(1)), data: { id: 210 } });
@@ -592,8 +595,8 @@ test('WhatsApp: first response time counts the start of a conversation, average 
   await deliver('whatsapp', inbox({ messages: [said('fr3', min(60))] })); await reply('fr4', min(62));
   const x = (await m.metrics.metrics('live', from, to)).whatsapp;
   assert.deepEqual([x.firstSeconds, x.avgSeconds, x.turns], [600, 360, 2]);
-  const v = (await m.views.DEPT_VIEWS.whatsapp.get(owner, new URLSearchParams())) as unknown as { trend: { day: string; incoming: number; conversations: number }[] };
-  const day = v.trend.find((d) => d.day === m.time.dayKey(from))!; assert.deepEqual([day.incoming, day.conversations], [2, 1], 'two messages, one customer');
+  const v = await m.views.DEPT_VIEWS.whatsapp.get(owner, new URLSearchParams());
+  const day = v.trend.daily.find((d) => d.key === m.time.dayKey(from))!; assert.deepEqual([day.incoming, day.conversations], [2, 1], 'two messages, one customer');
   await m.db.q(`delete from hq.messages where conversation_id = '966555'`); await m.db.q(`delete from hq.response_turns where conversation_id = '966555'`); await m.db.q(`delete from hq.conversations where id = '966555'`);
 });
 
@@ -694,6 +697,225 @@ test('every employee has a place for every state, and walks along the halls', ()
   assert.deepEqual(W.chatsBetween(free('social', 'marketing')), [['social', 'marketing']]);
   for (const [a, b] of W.chatsBetween(free(...ids))) { const p = W.spotFor(a, 'available', []), n = W.spotFor(b, 'available', []); assert.ok(Math.hypot(p.x - n.x, p.y - n.y) < 130, `${a} and ${b} stand together`); }
   const seats = ids.map((id) => W.spotFor(id, 'in_meeting', ids)); assert.equal(new Set(seats.map((s) => `${s.x},${s.y}`)).size, ids.length, 'nobody shares a chair');
+});
+
+/* ---- digital orders: reviewed, carried out, completed. Nothing is packed or shipped. ---- */
+type OrderRow = { stage: string; notes: string | null; paid: number | null; started_at: Date | null; completed_at: Date | null; status_since: Date };
+const orderRow = (id: string) => row<OrderRow>(`select stage, notes, paid::float8 as paid, started_at, completed_at, status_since from hq.orders where workspace = 'live' and id = $1`, id);
+const near = (a: Date | null, b: Date, why?: string) => assert.ok(a && Math.abs(new Date(a).getTime() - b.getTime()) < 5000, `${why ?? 'time'}: ${a && new Date(a).toISOString()} is not ${b.toISOString()}`);
+const taskFor = (rule: string, id: string) => row<{ id: string; status: string; assignee: string; evidence: string | null; for_user: string | null; title: string; due_at: Date | null; priority: string }>(`select * from hq.tasks where workspace = 'live' and rule = $1 and entity_id = $2 order by created_at desc limit 1`, rule, id);
+const moveTo = async (id: number, slug: string, created: number, more: object = {}) => {
+  const o = { ...order(id, slug, created), ...more }; fake.orders.set(String(id), o);
+  await deliver('salla', { event: 'order.status.updated', merchant: 777, created_at: new Date().toString(), data: { order: o } });
+  await m.rules.checkOrders('live');
+};
+const paidBy = (amount: number) => ({ payment_actions: { refund_action: { paid_amount: { amount, currency: 'SAR' }, refund_amount: { amount: 0, currency: 'SAR' } }, remaining_action: { paid_amount: { amount, currency: 'SAR' } } } });
+const person = async (name: string, role: string) => { await act('user.add', { name, email: `${name.toLowerCase()}@example.com`, role, password: 'a-long-password' }); return (await row<{ id: string }>('select id from hq.users where name = $1', name)).id; };
+
+test('digital orders: "completed" is the end, and no stage is about shipping', () => {
+  const stage = (s: string) => m.salla.stageFor(s);
+  assert.deepEqual([stage('under_review'), stage('in_progress'), stage('completed')], ['new', 'in_progress', 'completed']);
+  assert.deepEqual(m.types.STAGES, ['awaiting_payment', 'new', 'in_progress', 'completed', 'cancelled', 'refunded']);
+  for (const s of ['shipped', 'delivering', 'delivered']) assert.equal(stage(s), 'completed', `${s} comes after completed in Salla`);
+  assert.equal(m.salla.stageFor('completed', { completed: 'ready' }), 'completed', 'an old setting that names a removed stage is ignored');
+});
+
+test('Salla: customer notes and the money really paid are read, and unknown stays unknown', async () => {
+  await m.salla.syncSalla('live');
+  fake.orders.set('400', { ...order(400, 'under_review', 2, 300), ...paidBy(300), notes: 'Blue version please' });
+  fake.orders.set('401', order(401, 'under_review', 2, 200));
+  const at = [ago(3), new Date()] as const, before = (await m.metrics.metrics('live', ...at)).orders;
+  await m.salla.syncSalla('live');
+  assert.deepEqual([(await orderRow('400')).notes, (await orderRow('400')).paid, (await orderRow('401')).paid], ['Blue version please', 300, null]);
+  const o = (await m.metrics.metrics('live', ...at)).orders;
+  assert.deepEqual([o.sales - before.sales, o.collected - before.collected, o.unconfirmed - before.unconfirmed], [500, 300, 1]);
+  const v = await m.views.orderView(owner, '400'); assert.equal(v!.order.payment, 'paid');
+  assert.equal((await m.views.orderView(owner, '401'))!.order.payment, 'unknown');
+});
+
+test('Salla: start and completion dates of an order we first saw later come from its history, or stay empty', async () => {
+  fake.orders.set('410', order(410, 'completed', 50)); fake.orders.set('411', order(411, 'completed', 50));
+  fake.histories.set('410', [{ status: 'تم التنفيذ', at: ago(10) }, { status: 'قيد التنفيذ', at: ago(30) }, { status: 'بإنتظار المراجعة', at: ago(50) }]);
+  await m.salla.syncSalla('live');
+  const a = await orderRow('410'), b = await orderRow('411');
+  near(a.started_at, ago(30), 'started'); near(a.completed_at, ago(10), 'completed'); near(a.status_since, ago(10), 'since');
+  assert.deepEqual([b.started_at, b.completed_at], [null, null]);
+  assert.equal(Math.round((await m.views.orderView(owner, '410'))!.order.durationSeconds! / 3600), 20);
+  assert.equal((await m.views.orderView(owner, '411'))!.order.durationSeconds, null);
+});
+
+test('a new order opens a review task, starting it opens the work, completing it records and closes everything', async () => {
+  await moveTo(420, 'under_review', 0.1);
+  const review = await taskFor('order-review', '420');
+  assert.deepEqual([review.status, review.title], ['assigned', 'Review order 1420']);
+  await moveTo(420, 'in_progress', 0.1);
+  assert.equal((await taskFor('order-review', '420')).status, 'completed');
+  const work = await taskFor('order-work', '420'); assert.equal(work.status, 'assigned'); assert.match(work.title, /1420/);
+  near((await orderRow('420')).started_at, new Date(), 'started');
+  await moveTo(420, 'completed', 0.1);
+  const done = await taskFor('order-work', '420'); assert.equal(done.status, 'completed'); assert.match(done.evidence!, /completed/i);
+  near((await orderRow('420')).completed_at, new Date(), 'completed');
+  await moveTo(420, 'in_progress', 0.1);
+  assert.equal((await orderRow('420')).completed_at, null, 'reopened in Salla'); assert.notEqual((await taskFor('order-work', '420')).status, 'completed');
+  await moveTo(420, 'canceled', 0.1);
+  assert.match((await taskFor('order-work', '420')).evidence!, /cancel/i);
+});
+
+test('the team tracks an order: who, how far, until when, notes; Salla is not touched', async () => {
+  const lama = await person('Lama', 'ecommerce'), writes = fake.salla.writes.length;
+  await moveTo(430, 'in_progress', 1);
+  const due = new Date(Date.now() + 10 * 3600_000);
+  await act('order.work', { orderId: '430', assignee: lama, progress: 40, dueAt: due.toISOString() });
+  await act('order.note', { orderId: '430', note: 'Waiting for the logo file' });
+  const v = (await m.views.orderView(owner, '430'))!;
+  assert.deepEqual([v.order.assignee, v.order.progress, v.notes.map((n) => [n.author, n.body])], ['Lama', 40, [['Owner', 'Waiting for the logo file']]]);
+  const t = await taskFor('order-work', '430'); assert.deepEqual([t.status, t.for_user], ['in_progress', lama]); near(t.due_at, due);
+  const s = await m.views.DEPT_VIEWS.salla.get(owner, new URLSearchParams());
+  assert.ok(s.open.find((o) => o.id === '430')!.dueSoon); assert.deepEqual(s.team.find((p) => p.name === 'Lama')!.open, 1);
+  await act('order.work', { orderId: '430', progress: 60 });
+  assert.equal((await m.views.orderView(owner, '430'))!.order.assignee, 'Lama', 'what is not sent does not change');
+  assert.equal(fake.salla.writes.length, writes);
+  await assert.rejects(act('order.work', { orderId: 'nope', progress: 1 }), /not in the synchronised/);
+  const support = await person('Reem', 'support'); await assert.rejects(act('order.work', { orderId: '430', assignee: support }), /can't work on orders/);
+  assert.equal(m.permissions.can('support', 'orders.write'), false);
+  assert.ok(await row(`select 1 from hq.audit_log where action = 'order.work' and target = '430'`));
+});
+
+test('an order past its expected date alerts the person responsible; moving the date withdraws the alert', async () => {
+  const id = (await row<{ id: string }>(`select id from hq.users where name = 'Lama'`)).id;
+  await act('order.work', { orderId: '430', dueAt: ago(3).toISOString() });
+  const t = await taskFor('order-delay', '430'); assert.deepEqual([t.status, t.for_user], ['assigned', id]); assert.match(t.title, /1430/);
+  const me = await m.views.stateView({ ...owner, userId: id, role: 'ecommerce' }); assert.ok(me.alerts.find((a) => a.id === t.id));
+  assert.equal((await m.views.stateView(owner)).alerts.find((a) => a.id === t.id), undefined, 'the alert is for one person');
+  const says = async () => (await row<{ description: string }>(`select description from hq.tasks where id = '${t.id}'`)).description;
+  assert.match(await says(), /Responsible: Lama\. Value/);
+  await act('order.work', { orderId: '430', assignee: null }); assert.match(await says(), /Nobody is assigned to it yet\. Value/);
+  await act('order.work', { orderId: '430', assignee: id }); assert.match(await says(), /Responsible: Lama\. Value/, 'the task names the person of today');
+  await act('order.work', { orderId: '430', dueAt: new Date(Date.now() + 48 * 3600_000).toISOString() });
+  const after = await taskFor('order-delay', '430'); assert.equal(after.status, 'completed'); assert.match(after.evidence!, /no longer past/);
+});
+
+test('a status change counts only when Salla shows it', async () => {
+  fake.stuck = true;
+  const t = await act('order.requestStatus', { orderId: '430', slug: 'completed', reason: 'Delivered by email' }) as { id: string };
+  await assert.rejects(act('approval.decide', { id: t.id, decision: 'approved' }), /still shows/);
+  assert.equal((await orderRow('430')).stage, 'in_progress'); assert.equal((await m.tasks.getTask('live', t.id)).status, 'needs_approval');
+  fake.stuck = false;
+  await act('approval.decide', { id: t.id, decision: 'approved' });
+  assert.equal((await orderRow('430')).stage, 'completed');
+});
+
+test('the owner can start or complete an order in one step; others ask; cancelling always asks', async () => {
+  await moveTo(440, 'under_review', 1);
+  await assert.rejects(act('order.requestStatus', { orderId: '440', slug: 'in_progress', reason: 'x', now: true }, { ...owner, role: 'manager' }), /approval/);
+  await assert.rejects(act('order.requestStatus', { orderId: '440', slug: 'canceled', reason: 'x', now: true }), /approval/);
+  assert.equal((await orderRow('440')).stage, 'new');
+  const t = await act('order.requestStatus', { orderId: '440', slug: 'in_progress', reason: 'Reviewed', now: true }) as { status: string };
+  assert.equal(t.status, 'completed'); assert.equal((await orderRow('440')).stage, 'in_progress');
+  await assert.rejects(act('order.requestStatus', { orderId: '440', slug: 'shipped', reason: 'x' }), /./);
+});
+
+test('an office only receives the figures its role may see', async () => {
+  const get = async (role: string, d: 'salla' | 'whatsapp') => (await m.views.DEPT_VIEWS[d].get({ ...owner, role } as never, new URLSearchParams())).compare.monthly.cur;
+  const e = await get('ecommerce', 'salla'); assert.equal(typeof e.orders!.sales, 'number'); assert.deepEqual([e.finance, e.whatsapp], [null, null]);
+  const w = await get('support', 'whatsapp'); assert.equal(typeof w.whatsapp!.incoming, 'number'); assert.equal(w.finance, null);
+  assert.equal(typeof (await get('owner', 'salla')).finance!.expenses, 'number');
+});
+
+test('a refund after the month was reported corrects that report, and says so', async () => {
+  const at = new Date(Date.now() - 40 * 86_400_000), p = m.time.periodFor('monthly', at), end = m.time.monthStart(at, 1);
+  await m.salla.upsertOrder('live', m.salla.parseOrder({ ...order(450, 'completed', 40 * 24, 900), ...paidBy(900) })!, undefined, at, at);
+  const id = await m.report.saveReport('live', 'monthly', { complete: true, at: new Date(end.getTime() + 1000) });
+  const read = async () => (await row<{ data: { sections: { id: string; lines: { label: string; raw: number }[] }[]; notes: string[]; backlog: unknown } }>('select data from hq.reports where id = $1::uuid', id)).data;
+  const refunds = (d: Awaited<ReturnType<typeof read>>) => d.sections.find((s) => s.id === 'finance')!.lines.find((l) => l.label === 'Refunds')!.raw;
+  await m.report.correctReports('live'); // whatever the tests above refunded
+  const before = await read(); assert.equal(await m.report.correctReports('live'), 0, 'nothing changed yet');
+  assert.ok(new Date(p.from) < at);
+  await m.salla.upsertOrder('live', m.salla.parseOrder(order(450, 'restored', 40 * 24, 900))!);
+  assert.equal(await m.report.correctReports('live'), 1);
+  const after = await read(); assert.equal(refunds(after) - refunds(before), 900); assert.deepEqual(after.backlog, before.backlog);
+  assert.ok(after.notes.some((n) => /cancelled or refunded afterwards/.test(n))); assert.equal(await m.report.correctReports('live'), 0, 'once');
+  await m.db.q(`delete from hq.orders where id = '450'`); await m.db.q('delete from hq.reports where id = $1::uuid', [id]);
+});
+
+/* ---- the WhatsApp office: every figure is counted from stored messages ---- */
+const from2 = (id: string, h: number, who: string, text = 'hello') => ({ id, from: who, timestamp: at(h), type: 'text', text: { body: text } });
+const wview = async (q: Record<string, string> = {}, s: object = owner) => m.views.DEPT_VIEWS.whatsapp.get(s as never, new URLSearchParams(q));
+
+test('WhatsApp: unread counts what our team has not opened, and opening is not answering', async () => {
+  const who = '966555000001', before = (await wview()).now;
+  await deliver('whatsapp', inbox({ contacts: [{ wa_id: who, profile: { name: 'Unread' } }], messages: [from2('unread-1', 0.02, who), from2('unread-2', 0.01, who)] }));
+  const mine = async () => (await wview({ q: 'Unread' })).conversations.find((c) => c.id === who)!;
+  assert.equal((await mine()).unread, 2);
+  const now = (await wview()).now; assert.deepEqual([now.total - before.total, now.unread - before.unread, now.unanswered - before.unanswered, now.new_today - before.new_today], [1, 1, 1, 1]);
+  assert.ok((await wview({ filter: 'unread' })).conversations.some((c) => c.id === who));
+  await act('whatsapp.read', { conversationId: who });
+  assert.equal((await mine()).unread, 0); assert.ok((await mine()).waiting_since, 'the customer still waits');
+  await deliver('whatsapp', inbox({ messages: [from2('unread-3', 0, who)] })); assert.equal((await mine()).unread, 1);
+  await act('whatsapp.send', { conversationId: who, text: 'Hi' });
+  assert.equal((await mine()).unread, 0, 'answering is reading'); assert.equal((await mine()).waiting_since, null);
+  assert.equal((await wview()).now.answered - before.answered, 1);
+  await assert.rejects(act('whatsapp.read', { conversationId: 'nope' }), /no longer exists/);
+});
+
+test('WhatsApp: a new conversation is a first contact, and activity is given by day, week and month', async () => {
+  await m.db.q(`update hq.messages set at = now() where at > now()`); // a test above stamps one slightly ahead
+  const v = await wview(), t = v.trend;
+  assert.equal(t.daily.at(-1)!.started, v.now.new_today); assert.equal(t.daily.length, 14);
+  const [n] = await m.db.q<{ i: number; o: number }>(`select count(*) filter (where direction = 'in')::int as i, count(*) filter (where direction = 'out')::int as o from hq.messages where workspace = 'live' and at >= $1::timestamptz`, [m.time.dayStart(new Date()).toISOString()]);
+  assert.deepEqual([t.daily.at(-1)!.incoming, t.daily.at(-1)!.outgoing], [n.i, n.o]);
+  for (const k of ['weekly', 'monthly'] as const) assert.ok(t[k].length >= 1 && t[k].at(-1)!.incoming >= n.i, k);
+  assert.equal(v.compare.daily.cur.whatsapp!.incoming, n.i);
+});
+
+test('WhatsApp: the conversation shows who the customer is, from our own records', async () => {
+  const c = await m.views.conversationView(owner, '9665'); assert.ok(c);
+  assert.deepEqual(Object.keys(c!.customer).sort(), ['firstSeen', 'incoming', 'name', 'orders', 'outgoing', 'phone', 'spent', 'username']);
+  assert.equal(c!.customer.name, 'Sara'); assert.ok(c!.customer.incoming > 0);
+  assert.equal((await m.views.conversationView({ ...owner, role: 'social' } as never, '9665'))!.customer.spent, null, 'order figures need the right to see orders');
+});
+
+/* ---- characters: what they show is what the records say ---- */
+test('the WhatsApp desk shows what is really happening in the inbox', () => {
+  const a = m.employees.inboxActivity, now = Date.now(), base = { lastIn: null, lastOut: null, unanswered: 0, overdue: 0, escalated: 0, now }, ago = (min: number) => now - min * 60_000;
+  assert.equal(a(base), null);
+  const kind = (o: object) => a({ ...base, ...o })?.kind;
+  assert.deepEqual([kind({ lastOut: ago(1), unanswered: 2 }), kind({ lastIn: ago(1), unanswered: 1 }), kind({ lastIn: ago(9), unanswered: 1 }), kind({ lastIn: ago(60), unanswered: 1, overdue: 1 }), kind({ escalated: 1 }), kind({ lastIn: ago(1) })],
+    ['replying', 'incoming', 'waiting', 'unresolved', 'unresolved', undefined]);
+  assert.match(a({ ...base, lastIn: ago(60), unanswered: 3, overdue: 1 })!.text, /1 .*past/);
+  const idle = a({ ...base, answered: 2, lastOut: ago(30) })!; assert.equal(idle.kind, 'answered', 'every customer has our reply'); assert.match(idle.text, /2 customers/);
+  assert.equal(a({ ...base, answered: 2, unanswered: 1, lastIn: ago(20) })!.kind, 'waiting', 'someone who waits for us comes first');
+  for (const x of [idle, a({ ...base, unanswered: 3, lastIn: ago(20) })!]) assert.ok(x.label.length <= 16, 'short enough to stand above a character');
+});
+
+test('the Salla desk shows the orders that are really open', () => {
+  const a = m.employees.orderActivity, z = { review: 0, progress: 0, late: 0, completedAt: null as number | null, now: Date.now() };
+  assert.equal(a(z), null);
+  assert.deepEqual([a({ ...z, review: 2 })!.kind, a({ ...z, review: 2, progress: 1 })!.kind, a({ ...z, progress: 1 })!.kind, a({ ...z, late: 1, progress: 1 })!.kind, a({ ...z, completedAt: Date.now() - 60_000 })!.kind], ['reviewing', 'reviewing', 'executing', 'late', 'completed']);
+});
+
+test('employees carry their real activity, and nothing when the platform is not connected', async () => {
+  const find = async (id: string) => (await m.employees.listEmployees('live')).find((e) => e.id === id)!;
+  assert.equal((await find('support')).activity!.kind, 'replying', 'an answer was just sent');
+  assert.equal((await find('support')).state, 'working');
+  assert.ok((await find('salla')).activity);
+  const seen = await m.views.stateView({ ...owner, role: 'social' }), all = await m.views.stateView(owner), at = (v: typeof seen, id: string) => v.employees.find((e) => e.id === id)!;
+  assert.ok(at(all, 'support').activity); assert.equal(at(seen, 'support').activity, null, 'a role without WhatsApp does not learn its numbers');
+  assert.doesNotMatch(at(seen, 'support').stateReason, /customer|\d/);
+  await m.db.q(`update hq.integrations set status = 'configured' where workspace = 'live' and provider = 'whatsapp'`);
+  assert.equal((await find('support')).activity, null);
+  await m.db.q(`update hq.integrations set status = 'connected' where workspace = 'live' and provider = 'whatsapp'`);
+});
+
+test('a person linked to a desk works there on the orders they were given', async () => {
+  const id = (await row<{ id: string }>(`select id from hq.users where name = 'Lama'`)).id;
+  await act('employee.link', { id: 'orders', userId: id });
+  await moveTo(460, 'in_progress', 1); await act('order.work', { orderId: '460', assignee: id });
+  assert.equal((await taskFor('order-work', '460')).assignee, 'orders');
+  const lama = (await m.employees.listEmployees('live')).find((e) => e.id === 'orders')!;
+  assert.deepEqual([lama.name, lama.state, lama.room], ['Lama', 'offline', 'salla'], 'not signed in: the desk is empty, whatever was assigned');
+  await m.db.q(`insert into hq.sessions (token_hash, user_id, workspace, expires_at, last_seen_at) values ('lama', $1::uuid, 'live', now() + interval '1 hour', now())`, [id]);
+  assert.equal((await m.employees.listEmployees('live')).find((e) => e.id === 'orders')!.state, 'working');
 });
 
 /* ---- moving from a test account to the real one. These erase what the tests above collected, so they come last. ---- */

@@ -48,8 +48,8 @@ export async function buildReport(ws: Workspace, kind: MeetingKind, p: Period, p
   const n = (v: number) => nf.format(v), pct = (v: number) => `${Math.round(v * 100)}%`;
   const sections: ReportData['sections'] = [
     { id: 'orders', title: 'Orders and sales', room: 'salla', lines: [
-      line('Orders', (m) => m.orders.total, n, 'up', 'Salla', 'salla'), line('Sales', (m) => m.orders.sales, sar, 'up', 'Salla', 'salla'),
-      line('Average order', (m) => m.orders.average, sar, 'up', 'Salla', 'salla'), line('Cancelled', (m) => m.orders.cancelled, n, 'down', 'Salla', 'salla'), line('Returned', (m) => m.orders.refunded, n, 'down', 'Salla', 'salla')] },
+      line('Orders', (m) => m.orders.total, n, 'up', 'Salla', 'salla'), line('Total sales', (m) => m.orders.sales, sar, 'up', 'Salla', 'salla'),
+      line('Average order', (m) => m.orders.average, sar, 'up', 'Salla', 'salla'), line('Cancelled', (m) => m.orders.cancelled, n, 'down', 'Salla', 'salla'), line('Refunded', (m) => m.orders.refunded, n, 'down', 'Salla', 'salla')] },
     { id: 'support', title: 'Customer service', room: 'whatsapp', lines: [
       line('Messages received', (m) => m.whatsapp.incoming, n, null, 'WhatsApp', 'whatsapp'), line('Conversations', (m) => m.whatsapp.conversations, n, null, 'WhatsApp', 'whatsapp'),
       line('Response rate', (m) => m.whatsapp.rate, pct, 'up', 'WhatsApp', 'whatsapp'), line('First response time', (m) => m.whatsapp.firstSeconds, (v) => duration(v), 'down', 'WhatsApp', 'whatsapp'), line('Median response time', (m) => m.whatsapp.medianSeconds, (v) => duration(v), 'down', 'WhatsApp', 'whatsapp')] },
@@ -60,9 +60,10 @@ export async function buildReport(ws: Workspace, kind: MeetingKind, p: Period, p
       line('Tasks completed', (m) => m.tasks.completed, n, 'up', 'Task board'), line('Tasks created', (m) => m.tasks.created, n, null, 'Task board')] },
   ];
   if (kind !== 'daily') sections.push({ id: 'finance', title: 'Finance', room: 'finance', lines: [
-    line('Net revenue', (m) => m.orders.revenue, sar, 'up', 'Salla', 'salla'), line('Refunds', (m) => m.orders.refunds, sar, 'down', 'Salla', 'salla'),
+    line('Total sales', (m) => m.orders.sales, sar, 'up', 'Salla', 'salla'), line('Collected payments', (m) => m.orders.collected, sar, 'up', 'Salla', 'salla'),
+    line('Refunds', (m) => m.orders.refunds, sar, 'down', 'Salla', 'salla'), line('Revenue after refunds', (m) => m.orders.revenue, sar, 'up', 'Salla', 'salla'),
     line('Recorded expenses', (m) => (m.finance.entries ? m.finance.expenses : null), sar, 'down', 'Finance ledger', undefined, 'No expenses were recorded for this period.'),
-    line('Estimated net profit', (m) => m.finance.estimatedProfit, sar, 'up', 'Salla + finance ledger', undefined, 'Needs the cost of goods for this period.')] });
+    line('Estimated net profit', (m) => m.finance.estimatedProfit, sar, 'up', 'Salla + finance ledger', 'salla', 'Needs the expenses of this period.')] });
 
   const priorities: string[] = [];
   if (bl.approvals) priorities.push(`Decide ${bl.approvals} ${bl.approvals === 1 ? 'item' : 'items'} in Waiting for You.`);
@@ -72,6 +73,7 @@ export async function buildReport(ws: Workspace, kind: MeetingKind, p: Period, p
   for (const i of integ) if (i.status === 'error') priorities.unshift(`Restore the ${NAME[i.provider]} connection. Its numbers are out of date until then.`);
   const day = (d: string) => new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Riyadh', day: 'numeric', month: 'long', year: 'numeric' }).format(new Date(d));
   const notes = (['salla', 'whatsapp'] as const).flatMap((x) => { const d = cur.startsLate[x]; return on(x) && d ? [`${NAME[x]} records begin on ${day(d)}, so this period is ${new Date(d) >= p.to ? 'not covered' : 'only partly covered'}.`] : []; });
+  if (on('salla') && cur.orders.unconfirmed) notes.push(`Salla has not yet said how much was paid on ${cur.orders.unconfirmed} ${cur.orders.unconfirmed === 1 ? 'order' : 'orders'}, so collected payments may be higher.`);
   if (!partial) for (const i of integ) if (behind(i, p.to)) notes.push(`${NAME[i.provider]} was last synchronised before this period ended (${i.last_sync_at ? day(i.last_sync_at) : 'never'}), so later activity is missing.`);
   const achievements = [
     ...sections.flatMap((s) => s.lines.filter((l) => l.change !== null && l.good && (l.good === 'up' ? l.change! >= 0.1 : l.change! <= -0.1) && (l.raw ?? 0) + (l.prev ?? 0) >= 5).map((l) => `${l.label} ${l.change! > 0 ? 'rose' : 'fell'} ${Math.abs(Math.round(l.change! * 100))}% to ${l.value}.`)),
@@ -95,6 +97,23 @@ export async function saveReport(ws: Workspace, kind: MeetingKind, o: { complete
     [ws, kind, p.from.toISOString(), p.to.toISOString(), JSON.stringify(data), text, text ? 'ai' : null]);
   await publish(ws, 'meetings');
   return r!.id;
+}
+
+/** A refund or cancellation changes the figures of the period in which the order was placed. Reports already written for it get the new figures; what they say about the open work of that day stays. */
+export async function correctReports(ws: Workspace) {
+  const old = await q<{ id: string; kind: MeetingKind; period_end: string; data: ReportData }>(
+    `select id, kind, period_end, data from hq.reports r where workspace = $1 and data->>'partial' = 'false' and exists (select 1 from hq.orders o where o.workspace = r.workspace and o.created_at >= r.period_start and o.created_at < r.period_end and o.money_changed_at > r.created_at)
+     order by period_start desc limit 6`, [ws]);
+  for (const r of old) {
+    const now = await buildReport(ws, r.kind, lastComplete(r.kind, new Date(new Date(r.period_end).getTime() + 1000)), false);
+    const day = new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Riyadh', day: 'numeric', month: 'long', year: 'numeric' }).format(new Date());
+    const data: ReportData = { ...r.data, sections: now.sections, achievements: now.achievements, notes: [...(now.notes ?? []), `Corrected on ${day}: an order of this period was cancelled or refunded afterwards.`] };
+    const text = await narrate(data);
+    await q('update hq.reports set data = $2::text::jsonb, narrative = $3, narrative_source = $4, created_at = now() where id = $1::uuid', [r.id, JSON.stringify(data), text, text ? 'ai' : null]);
+    await audit(ws, 'operations', 'report.corrected', r.kind);
+  }
+  if (old.length) await publish(ws, 'meetings');
+  return old.length;
 }
 
 const PATIENCE = 6 * 3600_000;

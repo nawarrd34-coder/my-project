@@ -23,16 +23,20 @@ const plural = (n: number, w: string) => `${n} ${w}${n === 1 ? '' : 's'}`;
 const hours = (h: number) => (h >= 48 ? plural(Math.floor(h / 24), 'day') : plural(Math.floor(h), 'hour'));
 const connected = async (ws: Workspace, p: Provider) => (await one<{ status: string }>('select status from hq.integrations where workspace = $1 and provider = $2', [ws, p]))?.status === 'connected';
 
-export const DELAY_LABEL: Partial<Record<OrderStage, string>> = { new: 'under review', in_progress: 'in progress', ready: 'processed but not shipped', shipped: 'in delivery' };
-export const delayLimit = (s: OperationsSettings): Partial<Record<OrderStage, number>> =>
-  ({ new: s.delayNewHours, in_progress: s.delayInProgressHours, ready: s.delayReadyHours, shipped: s.delayShippedHours });
+const STAGE_WORD: Record<OrderStage, string> = { awaiting_payment: 'awaiting payment', new: 'under review', in_progress: 'in progress', completed: 'completed', cancelled: 'cancelled', refunded: 'refunded' };
+export const DELAY_LABEL: Partial<Record<OrderStage, string>> = { new: 'under review', in_progress: 'in progress' };
+export const delayLimit = (s: OperationsSettings): Partial<Record<OrderStage, number>> => ({ new: s.delayNewHours, in_progress: s.delayInProgressHours });
 
 export interface DelayedOrder { id: string; reference: string; stage: OrderStage; total: number; currency: string; hours: number }
-export async function delayedOrders(ws: Workspace, s: OperationsSettings, at = new Date()): Promise<DelayedOrder[]> {
-  return q<DelayedOrder>(
-    `select id, reference, stage, total::float8 as total, currency, (extract(epoch from $6::timestamptz - status_since) / 3600)::float8 as hours from hq.orders
-     where workspace = $1 and extract(epoch from $6::timestamptz - status_since) / 3600 > case stage when 'new' then $2::float8 when 'in_progress' then $3::float8 when 'ready' then $4::float8 when 'shipped' then $5::float8 else 1e9 end
-     order by status_since`, [ws, s.delayNewHours, s.delayInProgressHours, s.delayReadyHours, s.delayShippedHours, at.toISOString()]);
+export interface LateOrder extends DelayedOrder { due_at: string | null; late: number; assignee: string | null; assignee_user: string | null }
+/** Late: past the completion date the team promised, or, without one, longer in a stage than the limit in the settings. */
+export async function delayedOrders(ws: Workspace, s: OperationsSettings, at = new Date()): Promise<LateOrder[]> {
+  return q<LateOrder>(
+    `select * from (select o.id, o.reference, o.stage, o.total::float8 as total, o.currency, w.due_at, w.assignee, w.assignee_user, o.status_since,
+        (extract(epoch from $4::timestamptz - o.status_since) / 3600)::float8 as hours,
+        (extract(epoch from $4::timestamptz - case when o.stage = 'in_progress' then coalesce(w.due_at, o.status_since + make_interval(secs => $3::float8 * 3600)) else least(w.due_at, o.status_since + make_interval(secs => $2::float8 * 3600)) end) / 3600)::float8 as late
+      from hq.orders o left join hq.order_work w on w.workspace = o.workspace and w.order_id = o.id where o.workspace = $1 and o.stage in ('new','in_progress')) x
+     where late > 0 order by status_since`, [ws, s.delayNewHours, s.delayInProgressHours, at.toISOString()]);
 }
 
 /** Money that needs someone: a transfer the store must confirm, or a customer who started to pay and stopped (for a week, then it is an abandoned order). */
@@ -43,24 +47,45 @@ export async function pendingPayments(ws: Workspace, s: OperationsSettings): Pro
      order by status_slug = 'waiting_for_payment_confirmation' desc, status_since limit 200`, [ws, Math.ceil(s.delayPaymentHours)]);
 }
 
+/** The sentence in a late order's task that names its person. Kept in step when the order changes hands. */
+export const responsible = (name: string | null | undefined) => (name ? `Responsible: ${name}` : 'Nobody is assigned to it yet');
+
 export async function checkOrders(ws: Workspace) {
   if (!(await connected(ws, 'salla'))) return;
   await run(ws, 'salla', 'Order check', async () => {
     const s = await getSettings(ws), limit = delayLimit(s);
-    const late = await delayedOrders(ws, s);
+    const open = await q<{ id: string; reference: string; stage: OrderStage; total: number; currency: string; items: { name: string; quantity: number }[]; due_at: string | null; assignee: string | null; assignee_user: string | null; position: string | null }>(
+      `select o.id, o.reference, o.stage, o.total::float8 as total, o.currency, o.items, w.due_at, w.assignee, w.assignee_user, e.id as position from hq.orders o left join hq.order_work w on w.workspace = o.workspace and w.order_id = o.id
+         left join hq.employees e on e.workspace = o.workspace and e.user_id = w.assignee_user where o.workspace = $1 and o.stage in ('new','in_progress') order by o.created_at`, [ws]);
     let opened = 0;
+    const what = (o: (typeof open)[number]) => o.items?.map((i) => `${i.name}${i.quantity > 1 ? ` × ${i.quantity}` : ''}`).join(', ') || 'Product not given';
+    /** Why a task about an order is over, as the store shows it now. */
+    const moved = async (id: string) => { const o = await one<{ stage: OrderStage; status_name: string }>('select stage, status_name from hq.orders where workspace = $1 and id = $2', [ws, id]); return !o ? 'The order no longer exists in Salla.' : `Salla shows the order as "${o.status_name}" (${STAGE_WORD[o.stage]}).`; };
+    const key = (o: { id: string; stage: OrderStage }) => `${o.stage === 'new' ? 'order-review' : 'order-work'}:${o.id}`;
+    for (const o of open.slice(0, 200)) {
+      const about = `${what(o)}. Value: ${o.total.toFixed(2)} ${o.currency}.`;
+      if (await createTask(ws, {
+        ...(o.stage === 'new' ? { title: `Review order ${o.reference}`, description: `A new order is waiting for our team. ${about}`, rule: 'order-review', dueAt: new Date(Date.now() + s.delayNewHours * 3600_000) }
+          : { title: `Carry out order ${o.reference}`, description: `Produce and deliver the digital product. ${about}`, rule: 'order-work', dueAt: o.due_at ? new Date(o.due_at) : null }),
+        department: 'ecommerce', priority: 'normal', source: 'salla', dedupeKey: key(o), entity: { type: 'order', id: o.id }, actor: 'salla', assignee: o.position ?? undefined, forUser: o.assignee_user,
+      })) opened++;
+    }
+    const keys = open.map(key);
+    let closed = await clearRule(ws, 'order-review', keys, moved, 'salla') + await clearRule(ws, 'order-work', keys, moved, 'salla');
+
+    const late = await delayedOrders(ws, s);
     for (const o of late.slice(0, 200)) {
-      const over = o.hours / (limit[o.stage] ?? 1);
-      const priority: Priority = over > 3 ? 'urgent' : over > 1.75 ? 'high' : 'normal';
+      const over = o.hours / (limit[o.stage] ?? 1), promised = !!o.due_at && Date.parse(o.due_at) < Date.now();
+      const priority: Priority = promised ? (o.late > 72 ? 'urgent' : 'high') : over > 3 ? 'urgent' : over > 1.75 ? 'high' : 'normal';
       const t = await createTask(ws, {
         title: `Follow up delayed order ${o.reference}`,
-        description: `The order has been ${DELAY_LABEL[o.stage]} for ${hours(o.hours)}. The limit for this stage is ${hours(limit[o.stage]!)}. Value: ${o.total.toFixed(2)} ${o.currency}.`,
+        description: `${promised ? `The expected completion date passed ${hours(o.late)} ago` : `The order has been ${DELAY_LABEL[o.stage]} for ${hours(o.hours)}. The limit for this stage is ${hours(limit[o.stage]!)}`}. ${responsible(o.assignee)}. Value: ${o.total.toFixed(2)} ${o.currency}.`,
         department: 'ecommerce', priority, source: 'salla', rule: 'order-delay', dedupeKey: `order-delay:${o.id}:${o.stage}`, entity: { type: 'order', id: o.id },
-        dueAt: new Date(Date.now() + (priority === 'urgent' ? 4 : 24) * 3600_000), actor: 'salla',
+        dueAt: new Date(Date.now() + (priority === 'urgent' ? 4 : 24) * 3600_000), actor: 'salla', assignee: open.find((x) => x.id === o.id)?.position ?? undefined, forUser: o.assignee_user,
       });
       if (t) opened++;
     }
-    const closed = await clearRule(ws, 'order-delay', late.map((o) => `order-delay:${o.id}:${o.stage}`), 'The order moved to its next stage in Salla.', 'salla');
+    closed += await clearRule(ws, 'order-delay', late.map((o) => `order-delay:${o.id}:${o.stage}`), async (id, k) => (open.some((o) => o.id === id && k.endsWith(`:${o.stage}`)) ? 'The order is no longer past its expected date.' : `The order moved to its next stage. ${await moved(id)}`), 'salla');
     const unpaid = await pendingPayments(ws, s), pay = (o: { id: string; slug: string }) => `order-payment:${o.id}:${o.slug}`;
     for (const o of unpaid) {
       const confirm = o.slug === 'waiting_for_payment_confirmation';
@@ -73,13 +98,13 @@ export async function checkOrders(ws: Workspace) {
     const paid = await clearRule(ws, 'order-payment', unpaid.map(pay), 'The order is no longer waiting for a payment.', 'salla');
     const low = await q<{ id: string; name: string; quantity: number }>(
       `select id, name, quantity from hq.products where workspace = $1 and not unlimited and quantity is not null and quantity <= $2::int and coalesce(status,'sale') not in ('hidden','deleted') order by quantity limit 200`, [ws, s.lowStock]);
-    const key = (p: { id: string; quantity: number }) => `low-stock:${p.id}:${p.quantity <= 0 ? 'out' : 'low'}`;
+    const left = (p: { id: string; quantity: number }) => `low-stock:${p.id}:${p.quantity <= 0 ? 'out' : 'low'}`;
     for (const p of low) if (await createTask(ws, {
-      title: p.quantity <= 0 ? `Out of stock: ${p.name}` : `Review stock: ${p.name}`, description: `${plural(Math.max(0, p.quantity), 'unit')} left. The low-stock limit is ${s.lowStock}.`,
-      department: 'ecommerce', priority: p.quantity <= 0 ? 'high' : 'normal', source: 'salla', rule: 'low-stock', dedupeKey: key(p), entity: { type: 'product', id: p.id }, dueAt: new Date(Date.now() + 48 * 3600_000), actor: 'salla',
+      title: p.quantity <= 0 ? `Sold out in Salla: ${p.name}` : `Review stock: ${p.name}`, description: `${plural(Math.max(0, p.quantity), 'copy').replace('copys', 'copies')} left to sell. This product has a limited quantity in Salla; the warning limit is ${s.lowStock}.`,
+      department: 'ecommerce', priority: p.quantity <= 0 ? 'high' : 'normal', source: 'salla', rule: 'low-stock', dedupeKey: left(p), entity: { type: 'product', id: p.id }, dueAt: new Date(Date.now() + 48 * 3600_000), actor: 'salla',
     })) opened++;
-    const restocked = await clearRule(ws, 'low-stock', low.map(key), 'Stock is above the limit again.', 'salla');
-    return `${plural(late.length, 'delayed order')}, ${plural(unpaid.length, 'payment')} to follow up, ${plural(low.length, 'low-stock product')}. Opened ${opened}, closed ${closed + paid + restocked}.`;
+    const restocked = await clearRule(ws, 'low-stock', low.map(left), 'Stock is above the limit again.', 'salla');
+    return `${plural(open.filter((o) => o.stage === 'new').length, 'order')} to review, ${open.filter((o) => o.stage === 'in_progress').length} in progress, ${plural(late.length, 'delayed order')}, ${plural(unpaid.length, 'payment')} to follow up, ${plural(low.length, 'product')} nearly sold out. Opened ${opened}, closed ${closed + paid + restocked}.`;
   });
 }
 

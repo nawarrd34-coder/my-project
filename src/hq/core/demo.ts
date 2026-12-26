@@ -11,11 +11,11 @@ import { DAY, dayKey } from './time';
 
 /** Sample records for the 'demo' workspace only. They go through the same storage code as real ones. */
 const WS = 'demo' as const;
-const PRODUCTS = ['Violet Hoodie', 'Safety Pin Tee', 'Studio Cap', 'Canvas Tote', 'Night Riyadh Poster', 'Lavender Crewneck', 'Pin Necklace', 'Desk Mat XL', 'Sticker Pack', 'Enamel Pin Set', 'Oversized Tee', 'Studio Notebook'];
+const PRODUCTS = ['Logo design', 'Instagram template pack', 'Store banner set', 'Brand guidelines', 'Product page copy', 'Motion logo', 'CV design', 'Presentation template', 'Story highlight covers', 'Video subtitles', 'Business profile design', 'Social media calendar'];
 const NAMES = ['سارة', 'محمد', 'نورة', 'عبدالله', 'ريم', 'فهد', 'لمى', 'خالد', 'Huda', 'Yousef', 'العنود', 'تركي', 'Dana', 'سلطان'];
-const ASK = ['السلام عليكم، وين وصل طلبي؟', 'هل المقاس L متوفر؟', 'كم مدة التوصيل للدمام؟', 'Hi, is the violet hoodie back in stock?', 'أبغى أغير العنوان لو سمحت', 'هل في خصم على الكمية؟', 'Can I pay with Apple Pay?', 'الطلب وصل بس ناقص قطعة'];
-const REPLY = ['أهلاً فيك، طلبك في الطريق ويوصلك خلال يومين', 'نعم متوفر حالياً', 'التوصيل من يومين إلى أربعة أيام عمل', 'Yes, it is available now', 'تم، أبشر'];
-const VIDEOS = ['Packing 100 orders in one night', 'How the safety pin became our logo', 'Studio tour, night edition', 'Hoodie from sketch to street', 'Riyadh in purple', 'Answering your comments', 'What 199 SAR gets you', 'Behind the shoot', 'Three ways to style the crewneck', 'Friday restock'];
+const ASK = ['السلام عليكم، متى يكون التصميم جاهز؟', 'هل القالب يفتح على كانفا؟', 'كم مدة تنفيذ الشعار؟', 'Hi, can I get the logo as SVG too?', 'أبغى أغير الألوان لو سمحت', 'هل في خصم لو طلبت أكثر من تصميم؟', 'Can I pay with Apple Pay?', 'وصلني الملف بس ما يفتح عندي'];
+const REPLY = ['أهلاً فيك، طلبك قيد التنفيذ ويوصلك على الإيميل خلال يومين', 'نعم، يفتح على كانفا وفوتوشوب', 'التنفيذ من يومين إلى أربعة أيام عمل', 'Yes, we will add it to your files', 'تم، أبشر'];
+const VIDEOS = ['Five logos in one night', 'How the safety pin became our logo', 'Studio tour, night edition', 'A brand from sketch to screen', 'Riyadh in purple', 'Answering your comments', 'What 199 SAR gets you', 'Behind the design', 'Three ways to use one template', 'Friday critique'];
 
 function prng(seed: number) { return () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 2 ** 32; }; }
 async function pool<T>(items: T[], fn: (t: T, i: number) => Promise<unknown>, size = 5) {
@@ -32,7 +32,7 @@ export async function seedDemo() {
   await resetDemo();
   await ensureWorkspace(WS);
   const r = prng(20261225), pick = <T,>(a: T[]) => a[Math.floor(r() * a.length)], now = Date.now();
-  await pool(PRODUCTS, (name, i) => upsertProduct(WS, { id: `demo-p${i}`, name, sku: `YS-${100 + i}`, price: 39 + ((i * 47) % 260), currency: 'SAR', quantity: [42, 3, 18, 0, 65, 27, 9, 14, 210, 4, 33, 51][i], unlimited: i === 8, status: 'sale', sold: 20 + i * 13, image: null, url: null }));
+  await pool(PRODUCTS, (name, i) => upsertProduct(WS, { id: `demo-p${i}`, name, sku: `YS-${100 + i}`, price: 39 + ((i * 47) % 260), currency: 'SAR', quantity: i === 9 ? 3 : null, unlimited: i !== 9, status: 'sale', sold: 20 + i * 13, image: null, url: null }));
   const orders = [] as Parameters<typeof upsertOrder>[1][]; const since: Date[] = [];
   let ref = 48210;
   for (let d = 45; d >= 0; d--) {
@@ -40,19 +40,22 @@ export async function seedDemo() {
     for (let k = 0; k < n; k++) {
       const at = now - d * DAY - r() * DAY * 0.9; if (at > now) continue;
       const age = (now - at) / DAY, x = r();
-      const slug = x < 0.05 ? 'canceled' : x < 0.09 ? 'restored' : age > 6 ? 'delivered' : age > 3 ? (x < 0.75 ? 'delivered' : 'shipped') : age > 1.6 ? pick(['shipped', 'shipped', 'completed', 'in_progress']) : pick(['under_review', 'under_review', 'in_progress', 'completed', 'payment_pending']);
+      const slug = x < 0.05 ? 'canceled' : x < 0.09 ? 'restored' : age > 4 ? 'completed' : age > 1.4 ? pick(['completed', 'completed', 'completed', 'in_progress']) : pick(['under_review', 'under_review', 'in_progress', 'in_progress', 'completed', 'payment_pending']);
       const items = Array.from({ length: 1 + Math.floor(r() * 2.4) }, () => { const p = Math.floor(r() ** 1.6 * PRODUCTS.length), quantity = 1 + Math.floor(r() * 1.6); return { id: `demo-p${p}`, name: PRODUCTS[p], quantity, total: quantity * (39 + ((p * 47) % 260)) }; });
       const c = Math.floor(r() * 40);
-      orders.push({ id: `demo-o${ref}`, reference: String(ref++), slug, statusName: SALLA_STATUSES[slug].name, total: items.reduce((a, i) => a + i.total, 0) + 25, currency: 'SAR', createdAt: new Date(at), customerName: NAMES[c % NAMES.length], customerPhone: `9665000000${String(c).padStart(2, '0')}`, city: pick(['Riyadh', 'Jeddah', 'Dammam', 'Abha', 'Madinah']), items, shippingStatus: null, paymentMethod: pick(['mada', 'apple_pay', 'tabby', 'cod']) });
+      orders.push({ id: `demo-o${ref}`, reference: String(ref++), slug, statusName: SALLA_STATUSES[slug].name, total: items.reduce((a, i) => a + i.total, 0), currency: 'SAR', createdAt: new Date(at), customerName: NAMES[c % NAMES.length], customerPhone: `9665000000${String(c).padStart(2, '0')}`, city: pick(['Riyadh', 'Jeddah', 'Dammam', 'Abha', 'Madinah']), items, paymentMethod: pick(['mada', 'apple_pay', 'tabby', 'credit_card']), paid: slug === 'payment_pending' ? 0 : items.reduce((a, i) => a + i.total, 0), notes: r() < 0.25 ? pick(['أبغى الألوان هادية', 'Please keep it minimal', 'الشعار باللغتين لو سمحتوا']) : null });
       since.push(new Date(at + Math.min(0.5, age * 0.6) * DAY * r()));
     }
   }
   await pool(orders, (o, i) => upsertOrder(WS, o, {}, since[i]));
+  await q(`update hq.orders set started_at = created_at + (completed_at - created_at) * 0.3 where workspace = 'demo' and stage = 'completed'`);
+  const work = orders.filter((o) => ['in_progress', 'completed'].includes(o.slug));
+  await pool(work, (o, i) => q(`insert into hq.order_work (workspace, order_id, assignee, progress, due_at, updated_by) values ('demo',$1,$2,$3::int,$4::timestamptz,'Demo')`, [o.id, ['Noura (demo)', 'Fahad (demo)', 'Reem (demo)'][i % 3], o.slug === 'completed' ? 100 : 20 + (i % 4) * 20, o.slug === 'completed' ? null : new Date(now + (i % 5 - 1) * 14 * 3600_000).toISOString()]));
   await pool(Array.from({ length: 40 }, (_, i) => i), async (c) => {
     const rr = prng(900 + c), id = `9665000000${String(c).padStart(2, '0')}`; let n = 0;
     for (let turn = 1 + Math.floor(rr() * 4); turn > 0; turn--) {
       const last = turn === 1, t0 = last && c < 9 ? now - [6, 22, 48, 95, 190, 420, 1500, 11, 34][c] * 60_000 : last && c < 34 ? now - (0.4 + (c - 9) * 1.5 + rr()) * 3_600_000 : now - (turn * 5 + rr() * 5) * DAY * (c % 3 === 0 ? 0.35 : 1);
-      const body = last && c === 3 ? 'المنتج وصل مكسور وأبغى حل' : last && c === 5 ? 'أبغى استرجاع المبلغ لو سمحتوا' : ASK[Math.floor(rr() * ASK.length)];
+      const body = last && c === 3 ? 'عندي شكوى، الملف وصل خربان وأبغى حل' : last && c === 5 ? 'أبغى استرجاع المبلغ لو سمحتوا' : ASK[Math.floor(rr() * ASK.length)];
       await recordInbound(WS, { id: `demo-m${c}-${n++}`, from: { phone: id, name: NAMES[c % NAMES.length] }, type: 'text', body, at: new Date(t0) });
       if (rr() < 0.3) await recordInbound(WS, { id: `demo-m${c}-${n++}`, from: { phone: id, name: NAMES[c % NAMES.length] }, type: 'text', body: '؟', at: new Date(t0 + 60_000) });
       if (!(last && c < 9)) await recordOutbound(WS, { id: `demo-m${c}-${n++}`, to: { phone: id }, type: 'text', body: REPLY[Math.floor(rr() * REPLY.length)], at: new Date(t0 + (2 + rr() ** 3 * (last ? 20 : 160)) * 60_000), by: ['Noura (demo)', 'Fahad (demo)'][c % 2] });
@@ -67,7 +70,7 @@ export async function seedDemo() {
   }
   let v = total, f = 18420;
   for (let d = 0; d <= 45; d++) { await upsertSnapshot(WS, dayKey(new Date(now - d * DAY)), { followers: f, likes: null, videos: 24, views: v }); v -= Math.round(2200 + r() * 5200); f -= Math.round(18 + r() * 60); }
-  for (const [category, amount, day] of [['cost_of_goods', 14800, 2], ['marketing', 3900, 4], ['shipping', 2700, 6], ['software', 640, 9], ['cost_of_goods', 21500, 33], ['marketing', 5200, 36], ['shipping', 4100, 38]] as const)
+  for (const [category, amount, day] of [['salaries', 14800, 2], ['marketing', 3900, 4], ['payment_fees', 1100, 6], ['software', 640, 9], ['salaries', 14800, 33], ['marketing', 5200, 36], ['payment_fees', 1300, 38]] as const)
     await q(`insert into hq.expenses (workspace, category, amount, note, spent_on, created_by) values ('demo',$1,$2::numeric,'Demo entry',$3::date,'Demo')`, [category, amount, dayKey(new Date(now - day * DAY))]);
   for (const [p, name] of [['salla', 'Demo store'], ['whatsapp', 'Demo number'], ['tiktok', '@demo']])
     await q(`update hq.integrations set status = 'connected', connected_at = now(), last_sync_at = now(), last_event_at = now(), scopes = 'user.info.basic,user.info.stats,video.list', account = $2::text::jsonb where workspace = 'demo' and provider = $1`, [p, JSON.stringify({ name })]);
@@ -88,9 +91,9 @@ export async function simulate(kind: (typeof SIMULATIONS)[number]): Promise<stri
     await push('salla', { event: 'order.created', merchant: 0, created_at: String(n), data: { id: `demo-o${n}`, reference_id: String(60000 + (n % 40000)), date, status: { name: 'Under review', slug: 'under_review' }, amounts: { total: { amount: 214, currency: 'SAR' } }, customer: { first_name: NAMES[n % NAMES.length], mobile: 500000001, mobile_code: '+966', city: 'Riyadh' }, items: [{ product_id: `demo-p${i}`, name: PRODUCTS[i], quantity: 1, amounts: { total: { amount: 189, currency: 'SAR' } } }], payment_method: 'mada' } });
     msg = 'A demo order arrived through the Salla webhook handler.';
   } else if (kind === 'advance') {
-    const o = await one<{ id: string; reference: string; total: number; created_at: string; stage: string }>(`select id, reference, total::float8 as total, created_at, stage from hq.orders where workspace = 'demo' and stage in ('new','in_progress','ready') order by status_since limit 1`);
+    const o = await one<{ id: string; reference: string; total: number; created_at: string; stage: string }>(`select id, reference, total::float8 as total, created_at, stage from hq.orders where workspace = 'demo' and stage in ('new','in_progress') order by status_since limit 1`);
     if (!o) return 'No open demo order is left to move.';
-    const slug = { new: 'in_progress', in_progress: 'completed', ready: 'shipped' }[o.stage]!;
+    const slug = o.stage === 'new' ? 'in_progress' : 'completed';
     await push('salla', { event: 'order.status.updated', merchant: 0, created_at: String(n), data: { order: { id: o.id, reference_id: o.reference, date: fmt(new Date(o.created_at)), status: { slug, name: SALLA_STATUSES[slug].name }, total: { amount: o.total, currency: 'SAR' } } } });
     msg = `Demo order ${o.reference} moved to ${SALLA_STATUSES[slug].name}.`;
   } else if (kind === 'message') {

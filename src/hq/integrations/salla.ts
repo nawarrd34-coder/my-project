@@ -14,6 +14,10 @@ const ACCOUNTS = () => process.env.SALLA_ACCOUNTS_BASE ?? 'https://accounts.sall
 const API = () => process.env.SALLA_API_BASE ?? 'https://api.salla.dev/admin/v2';
 export const SALLA_SCOPES = 'offline_access orders.read_write products.read';
 
+/**
+ * Salla's fixed statuses. In Salla's words `completed` is "successfully paid for and delivered to the customer", which is where a digital
+ * order ends. The three shipping statuses come after it and should not occur here; if one does, the order is still finished.
+ */
 export const SALLA_STATUSES: Record<string, { stage: OrderStage; name: string }> = {
   payment_pending: { stage: 'awaiting_payment', name: 'Awaiting payment' },
   waiting_for_payment_confirmation: { stage: 'awaiting_payment', name: 'Payment to confirm' },
@@ -21,14 +25,16 @@ export const SALLA_STATUSES: Record<string, { stage: OrderStage; name: string }>
   request_quote: { stage: 'awaiting_payment', name: 'Quote requested' },
   under_review: { stage: 'new', name: 'Under review' },
   in_progress: { stage: 'in_progress', name: 'In progress' },
-  completed: { stage: 'ready', name: 'Processed' },
-  shipped: { stage: 'shipped', name: 'Shipped' },
-  delivering: { stage: 'shipped', name: 'Out for delivery' },
+  completed: { stage: 'completed', name: 'Completed' },
+  shipped: { stage: 'completed', name: 'Shipped' },
+  delivering: { stage: 'completed', name: 'Out for delivery' },
   delivered: { stage: 'completed', name: 'Delivered' },
   canceled: { stage: 'cancelled', name: 'Cancelled' },
-  restoring: { stage: 'refunded', name: 'Return in progress' },
-  restored: { stage: 'refunded', name: 'Returned' },
+  restoring: { stage: 'refunded', name: 'Refund in progress' },
+  restored: { stage: 'refunded', name: 'Refunded' },
 };
+/** What a person may ask to change an order to. */
+export const REQUESTABLE = ['under_review', 'in_progress', 'completed', 'canceled', 'restoring'] as const;
 export function stageFor(slug: string, overrides: Record<string, string> = {}): OrderStage {
   const o = overrides[slug] as OrderStage | undefined;
   return o && STAGES.includes(o) ? o : SALLA_STATUSES[slug]?.stage ?? 'in_progress';
@@ -57,30 +63,36 @@ export interface OrderInput {
   id: string; reference: string; slug: string; statusName: string; total: number; currency: string; createdAt: Date;
   customerName: string | null; customerPhone: string | null; city: string | null;
   items: { id: string | null; name: string; quantity: number; total: number | null }[];
-  shippingStatus: string | null; paymentMethod: string | null; refunded?: number;
+  paymentMethod: string | null; refunded?: number;
+  /** Undefined: this answer does not carry it, which is not the same as empty. */
+  notes?: string | null; paid?: number; adminUrl?: string | null;
 }
 
 export function parseOrder(raw: unknown): OrderInput | null {
   const o = obj(raw);
-  const status = obj(o.status), amounts = obj(o.amounts), c = obj(o.customer), ship = obj(o.shipping);
+  const status = obj(o.status), amounts = obj(o.amounts), c = obj(o.customer);
   const id = str(o.id), created = sallaDate(o.date ?? o.created_at), slug = str(status.slug);
   if (!id || !created || !slug) return null;
   const total = money(o.total ?? amounts.total);
-  const first = Array.isArray(o.shipments) ? obj(o.shipments[0]) : {}, refund = obj(obj(o.payment_actions).refund_action);
+  const pay = obj(o.payment_actions), refund = obj(pay.refund_action), paid = obj(pay.remaining_action).paid_amount ?? refund.paid_amount;
   return {
     id, reference: str(o.reference_id) ?? id, slug, // A store can rename a status or add its own under it: show the name its team knows.
     statusName: str(obj(status.customized).name) ?? str(status.name) ?? SALLA_STATUSES[slug]?.name ?? slug,
     total: total.amount, currency: total.currency, createdAt: created,
     customerName: str([c.first_name, c.last_name].filter(Boolean).join(' ')) ?? str(c.full_name) ?? str(c.name),
     customerPhone: c.mobile ? `${str(c.mobile_code) ?? ''}${c.mobile}`.replace(/\D/g, '') : null,
-    city: str(c.city) ?? str(obj(ship.address).city),
+    city: str(c.city),
     items: (Array.isArray(o.items) ? o.items : []).map((i) => {
       const x = obj(i), a = obj(x.amounts);
       return { id: str(x.product_id ?? obj(x.product).id), name: str(x.name) ?? 'Item', quantity: Number(x.quantity) || 1, total: a.total ? money(a.total).amount : null };
     }),
-    shippingStatus: str(first.status) ?? str(obj(ship.shipment).status) ?? str(obj(ship.company).name) ?? str(ship.company), paymentMethod: str(o.payment_method), refunded: money(refund.refund_amount).amount,
+    paymentMethod: str(o.payment_method), refunded: money(refund.refund_amount).amount,
+    notes: 'notes' in o ? str(o.notes) : undefined, paid: paid === undefined || paid === null ? undefined : money(paid).amount, adminUrl: safeUrl(obj(o.urls).admin),
   };
 }
+
+/** Shown as a link, so only a real web address is kept. */
+const safeUrl = (v: unknown) => { const u = str(v); return u && /^https:\/\//.test(u) ? u : null; };
 
 export interface ProductInput {
   id: string; name: string; sku: string | null; price: number; currency: string; quantity: number | null; unlimited: boolean;
@@ -103,18 +115,23 @@ export async function upsertOrder(ws: Workspace, o: OrderInput, overrides?: Reco
   const map = overrides ?? (await getSettings(ws)).stageOverrides;
   const since = statusAt ?? (o.slug === 'under_review' || SALLA_STATUSES[o.slug]?.stage === 'awaiting_payment' ? o.createdAt : new Date());
   await q(
-    `insert into hq.orders as t (workspace, id, reference, status_slug, status_name, stage, total, currency, customer_name, customer_phone, city, items, shipping_status, payment_method, created_at, status_since, event_at, refunded)
-     values ($1,$2,$3,$4,$5,$6,$7::numeric,$8,$9,$10,$11,$12::text::jsonb,$13,$14,$15::timestamptz,$16::timestamptz,$17::timestamptz,$18::numeric)
+    `insert into hq.orders as t (workspace, id, reference, status_slug, status_name, stage, total, currency, customer_name, customer_phone, city, items, payment_method, created_at, status_since, event_at, refunded, notes, paid, admin_url, started_at, completed_at)
+     values ($1,$2,$3,$4,$5,$6,$7::numeric,$8,$9,$10,$11,$12::text::jsonb,$13,$14::timestamptz,$15::timestamptz,$16::timestamptz,$17::numeric,$18,$20::numeric,$21,
+       -- An order first seen in this status may have reached it long ago: only a dated event says when.
+       case when $22::boolean and $6 = 'in_progress' then $15::timestamptz end, case when $22::boolean and $6 = 'completed' then $15::timestamptz end)
      on conflict (workspace, id) do update set status_slug = excluded.status_slug, status_name = excluded.status_name, stage = excluded.stage,
        total = excluded.total, currency = excluded.currency,
        customer_name = coalesce(excluded.customer_name, t.customer_name), customer_phone = coalesce(excluded.customer_phone, t.customer_phone), city = coalesce(excluded.city, t.city),
        -- The order list names the items but leaves out their product and price, so it never replaces a fuller copy.
        items = case when jsonb_array_length(excluded.items) = 0 or (excluded.items->0->>'id' is null and t.items->0->>'id' is not null) then t.items else excluded.items end,
-       shipping_status = coalesce(excluded.shipping_status, t.shipping_status), payment_method = coalesce(excluded.payment_method, t.payment_method),
+       payment_method = coalesce(excluded.payment_method, t.payment_method), notes = case when $19::boolean then excluded.notes else t.notes end, paid = coalesce(excluded.paid, t.paid), admin_url = coalesce(excluded.admin_url, t.admin_url),
+       money_changed_at = case when excluded.refunded > t.refunded or (excluded.stage in ('cancelled','refunded') and t.stage <> excluded.stage) then now() else t.money_changed_at end,
+       started_at = case when excluded.stage = 'in_progress' and t.stage <> 'in_progress' then coalesce(t.started_at, excluded.status_since) else t.started_at end,
+       completed_at = case when excluded.stage in ('awaiting_payment', 'new', 'in_progress') then null when excluded.stage = 'completed' and t.stage <> 'completed' then coalesce(t.completed_at, excluded.status_since) else t.completed_at end,
        status_since = case when t.status_slug <> excluded.status_slug then excluded.status_since else t.status_since end, event_at = excluded.event_at, refunded = greatest(excluded.refunded, t.refunded), synced_at = now()
      where t.event_at is null or excluded.event_at >= t.event_at`,
     [ws, o.id, o.reference, o.slug, o.statusName, stageFor(o.slug, map), o.total, o.currency, o.customerName, o.customerPhone, o.city, JSON.stringify(o.items),
-      o.shippingStatus, o.paymentMethod, o.createdAt.toISOString(), since.toISOString(), eventAt.toISOString(), o.refunded ?? 0]);
+      o.paymentMethod, o.createdAt.toISOString(), since.toISOString(), eventAt.toISOString(), o.refunded ?? 0, o.notes ?? null, o.notes !== undefined, o.paid ?? null, o.adminUrl ?? null, !!statusAt]);
 }
 export async function upsertProduct(ws: Workspace, p: ProductInput) {
   await q(
@@ -256,8 +273,11 @@ export async function syncSalla(ws: Workspace, budgetMs = 40_000): Promise<{ ord
       await saveCursor(ws, 'salla', { ...cur });
     }
     const open = await q<{ id: string }>(
-      `select id from hq.orders where workspace = $1 and stage in ('awaiting_payment','new','in_progress','ready','shipped') and created_at < now() - interval '3 days' and synced_at < now() - interval '30 minutes' order by synced_at limit 25`, [ws]);
+      `select id from hq.orders where workspace = $1 and stage in ('awaiting_payment','new','in_progress') and created_at < now() - interval '3 days' and synced_at < now() - interval '30 minutes' order by synced_at limit 25`, [ws]);
     for (const { id } of open) { if (left() < 6000) break; await refreshOrder(ws, id); orders.add(id); }
+    // Notes and dates are not in the list. They are read once for each order and status, newest first.
+    const bare = await q<{ id: string }>(`select id from hq.orders where workspace = $1 and stage in ('new','in_progress','completed') and detail_slug is distinct from status_slug and created_at > now() - interval '60 days' order by stage = 'completed', created_at desc limit 25`, [ws]);
+    for (const { id } of bare) { if (left() < 10_000) break; await refreshOrder(ws, id); await readHistory(ws, id); }
     if (Date.now() - (cur.productsAt ?? 0) > 30 * 60_000 && left() > 6000) {
       const seen: string[] = [];
       for (let p = 1; ; p++) {
@@ -294,6 +314,32 @@ export async function refreshOrder(ws: Workspace, id: string) {
     await q('delete from hq.orders where workspace = $1 and id = $2', [ws, id]); // deleted in the store
   }
 }
+const plain = (s: string) => s.replace(/[أإآ]/g, 'ا').replace(/\s+/g, ' ').trim().toLowerCase();
+const NAMED: Record<string, string> = { 'قيد التنفيذ': 'in_progress', 'in progress': 'in_progress', 'تم التنفيذ': 'completed', 'completed': 'completed' };
+/** When the work on an order began and ended, from the store's own history of it. That history names statuses in words, not by their fixed key. */
+async function readHistory(ws: Workspace, id: string) {
+  const o = await one<{ status_slug: string; stage: string }>('select status_slug, stage from hq.orders where workspace = $1 and id = $2', [ws, id]);
+  if (!o) return;
+  if (o.stage !== 'new') {
+    const merchant = await ready(ws), rows: { status: string; at: number }[] = [];
+    try {
+      for (let page = 1; page <= 5; page++) {
+        const r = await call<Page>(ws, `/orders/${encodeURIComponent(id)}/histories?page=${page}`);
+        await same(ws, merchant);
+        for (const raw of r.data ?? []) { const h = obj(raw), at = sallaDate(h.created_at), status = str(h.status); if (at && status) rows.push({ status: plain(status), at: at.getTime() }); }
+        if (!r.data?.length || page >= (r.pagination?.totalPages ?? page)) break;
+      }
+    } catch (e) { if (!(e instanceof ApiError && [403, 404].includes(e.status))) throw e; } // the store does not let us read it: the dates stay as they are
+    const seen = await q<{ slug: string; name: string }>('select distinct status_slug as slug, status_name as name from hq.orders where workspace = $1', [ws]);
+    const names = new Map([...Object.entries(NAMED), ...seen.map((s) => [plain(s.name), s.slug] as const)].map(([n, s]) => [plain(n), s]));
+    const steps = rows.sort((a, b) => a.at - b.at).map((r) => ({ stage: names.has(r.status) ? stageFor(names.get(r.status)!) : null, at: r.at })).filter((r) => r.stage);
+    const begun = steps.find((s) => s.stage === 'in_progress')?.at, last = steps.findLastIndex((s) => s.stage !== o.stage), now = steps[last + 1]?.at; // the first entry of the status it is in now
+    const iso = (t?: number) => (t ? new Date(t).toISOString() : null);
+    await q(`update hq.orders set started_at = coalesce($3::timestamptz, started_at), completed_at = case when stage = 'completed' then coalesce($4::timestamptz, completed_at) end, status_since = coalesce($4::timestamptz, status_since)
+      where workspace = $1 and id = $2 and status_slug = $5`, [ws, id, iso(begun), iso(now), o.status_slug]);
+  }
+  await q('update hq.orders set detail_slug = $3 where workspace = $1 and id = $2 and status_slug = $3', [ws, id, o.status_slug]);
+}
 async function refreshProduct(ws: Workspace, id: string) {
   const merchant = await ready(ws);
   try {
@@ -310,8 +356,8 @@ async function refreshProduct(ws: Workspace, id: string) {
 /** The only write to the store. Reached exclusively through an approved task. */
 export async function updateOrderStatus(ws: Workspace, id: string, slug: string): Promise<string> {
   if (ws === 'demo') {
-    const s = SALLA_STATUSES[slug];
-    await q(`update hq.orders set status_slug = $3, status_name = $4, stage = $5, status_since = now() where workspace = 'demo' and id = $2 and $1 = 'demo'`, [ws, id, slug, s?.name ?? slug, stageFor(slug)]);
+    const s = SALLA_STATUSES[slug], stage = stageFor(slug);
+    await q(`update hq.orders set status_slug = $3, status_name = $4, stage = $5, status_since = now(), started_at = case when $5 = 'in_progress' then coalesce(started_at, now()) else started_at end, completed_at = case when $5 = 'completed' then now() end where workspace = 'demo' and id = $2 and $1 = 'demo'`, [ws, id, slug, s?.name ?? slug, stage]);
     await publish(ws, 'orders');
     return 'Demo order updated. Nothing was sent to Salla.';
   }
@@ -319,7 +365,10 @@ export async function updateOrderStatus(ws: Workspace, id: string, slug: string)
   await call(ws, `/orders/${encodeURIComponent(id)}/status`, { method: 'POST', body: JSON.stringify({ slug }) });
   await refreshOrder(ws, id);
   await publish(ws, 'orders');
-  return `Salla accepted the new status "${SALLA_STATUSES[slug]?.name ?? slug}".`;
+  // An accepted request is not yet a changed order: only what the store shows afterwards counts.
+  const now = await one<{ status_slug: string; status_name: string }>('select status_slug, status_name from hq.orders where workspace = $1 and id = $2', [ws, id]);
+  if (now?.status_slug !== slug) throw new ApiError('Salla', 409, `Salla took the request but still shows the order as "${now?.status_name ?? 'deleted'}". Look at it in Salla before trying again.`);
+  return `Salla shows the order as "${now.status_name}".`;
 }
 
 /* ---------- webhooks ---------- */
@@ -356,6 +405,8 @@ export async function handleSallaEvent(ws: Workspace, p: Json): Promise<void> {
     const stale = !at || Date.now() - at.getTime() > 2 * 60_000;
     if (ws === 'live' && id && (stale || !full?.items.length)) await refreshOrder(ws, id);
     else if (full) await upsertOrder(ws, full, undefined, event === 'order.created' ? full.createdAt : at ?? new Date(), new Date(Math.min(Date.now(), (at?.getTime() ?? Infinity) + 999))); // event times have no milliseconds, and are never later than now
+    if (ws === 'live' && id && full && !stale) await refreshOrder(ws, id).catch(() => {}); // the event leaves out the payment and the notes; the next synchronisation asks again
+    if (ws === 'live' && id) await readHistory(ws, id).catch(() => {});
     await publish(ws, 'orders');
   } else if (event.startsWith('product.')) {
     const id = str(data.id);

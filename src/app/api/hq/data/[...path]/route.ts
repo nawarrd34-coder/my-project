@@ -2,7 +2,7 @@ import { errorResponse, HttpError, requireSession } from '@/hq/core/auth';
 import { rosterById } from '@/hq/core/roster';
 import { can, visibleDepartments } from '@/hq/core/permissions';
 import { getTask, taskEvents, TaskError } from '@/hq/core/tasks';
-import { boardView, conversationView, DEPT_VIEWS, settingsView } from '@/hq/core/views';
+import { boardView, conversationView, DEPT_VIEWS, orderView, settingsView } from '@/hq/core/views';
 import { one, q } from '@/hq/db/client';
 
 export async function GET(req: Request, ctx: { params: Promise<{ path: string[] }> }) {
@@ -16,6 +16,12 @@ export async function GET(req: Request, ctx: { params: Promise<{ path: string[] 
         if (!v) throw new HttpError(404, 'There is no such office.');
         need(v.perm);
         return Response.json(await v.get(s, url.searchParams));
+      }
+      case 'order': {
+        need('orders.read');
+        const o = await orderView(s, id);
+        if (!o) throw new HttpError(404, 'This order is not in the synchronised records.');
+        return Response.json(o);
       }
       case 'conversation': {
         need('whatsapp.read');

@@ -97,6 +97,7 @@ export async function recordInbound(ws: Workspace, m: { id: string; from: Custom
        preview = case when excluded.last_in_at >= coalesce(greatest(c.last_in_at, c.last_out_at), excluded.last_in_at) then excluded.preview else c.preview end,
        status = case when c.status = 'closed' and $7::boolean then 'open' else c.status end, closed_at = case when $7::boolean then null else c.closed_at end`,
     [ws, conv, m.from.name ?? null, m.from.phone, m.at.toISOString(), m.body.slice(0, 200), asks, m.from.userId ?? null, m.from.username ?? null]);
+  if (asks) await q(`update hq.messages m set unread = true from hq.conversations c where m.workspace = $1 and m.id = $2 and c.workspace = m.workspace and c.id = m.conversation_id and (c.last_out_at is null or c.last_out_at < m.at)`, [ws, m.id]);
   if (asks) await q(
     `insert into hq.response_turns (workspace, conversation_id, started_at)
      select $1, $2, $3::timestamptz from hq.conversations where workspace = $1 and id = $2 and waiting_since is not null
@@ -119,6 +120,8 @@ export async function recordOutbound(ws: Workspace, m: { id: string; to: Custome
        waiting_since = case when c.waiting_since <= excluded.last_out_at then null else c.waiting_since end,
        status = case when c.status = 'open' then 'in_progress' else c.status end`,
     [ws, conv, m.at.toISOString(), m.body.slice(0, 200), m.to.phone, m.to.userId ?? null, m.to.username ?? null]);
+  // Whoever answers, here or on the phone, has read what came before.
+  await q(`update hq.messages set unread = false where workspace = $1 and conversation_id = $2 and unread and at <= $3::timestamptz`, [ws, conv, m.at.toISOString()]);
   await q(`update hq.response_turns set answered_at = $3::timestamptz, answered_by = $4 where workspace = $1 and conversation_id = $2 and answered_at is null and started_at <= $3::timestamptz`,
     [ws, conv, m.at.toISOString(), m.by]);
   return true;

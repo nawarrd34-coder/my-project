@@ -11,7 +11,7 @@ export const ROOMS: Room[] = [
   { id: 'meeting', label: 'Meeting Room', x: 1240, y: 7, w: 382, h: 215, view: 'meetings' },
   { id: 'it', label: 'IT & Development', x: 0, y: 364, w: 389, h: 172, view: 'it' },
   { id: 'central', label: 'Central HQ', x: 480, y: 300, w: 661, h: 236, view: 'central' },
-  { id: 'whatsapp', label: 'WhatsApp Support', x: 1241, y: 356, w: 381, h: 180, provider: 'whatsapp', view: 'whatsapp' },
+  { id: 'whatsapp', label: 'WhatsApp HQ', x: 1241, y: 356, w: 381, h: 180, provider: 'whatsapp', view: 'whatsapp' },
   { id: 'finance', label: 'Finance HQ', x: 0, y: 629, w: 390, h: 189, view: 'finance' },
   { id: 'lobby', label: 'Reception & Lobby', x: 465, y: 600, w: 692, h: 218, view: 'team' },
   { id: 'operations', label: 'Operations', x: 1265, y: 636, w: 357, h: 182, view: 'operations' },
@@ -27,6 +27,8 @@ export const DESK: Record<string, { room: RoomId } & Point> = {
   marketing: { room: 'social', ...chair('social', 89, 144) },
   social: { room: 'social', ...chair('social', 157, 144) },
   salla: { room: 'salla', ...chair('salla', 152, 144) },
+  orders: { room: 'salla', ...chair('salla', 218, 144) },
+  care: { room: 'whatsapp', ...chair('whatsapp', 270, 135) },
   it: { room: 'it', ...chair('it', 205, 121) },
   ceo: { room: 'central', ...chair('central', 152, 189) },
   hr: { room: 'central', ...chair('central', 481, 189) },
@@ -39,6 +41,7 @@ export const DESK: Record<string, { room: RoomId } & Point> = {
 const BREAK: Record<string, Point> = {
   creative: { x: 446, y: 268 }, marketing: { x: 705, y: 806 }, social: { x: 636, y: 806 }, salla: { x: 1112, y: 268 }, it: { x: 396, y: 596 },
   ceo: { x: 776, y: 584 }, hr: { x: 852, y: 584 }, support: { x: 1252, y: 596 }, finance: { x: 480, y: 596 }, operations: { x: 1140, y: 596 }, pm: { x: 985, y: 806 },
+  orders: { x: 1040, y: 268 }, care: { x: 1332, y: 596 },
 };
 /** Two people who are both free and stand together: by the sofas, in front of the reception, at the water cooler and at the coffee machine. */
 const COMPANY = [['social', 'marketing'], ['ceo', 'hr'], ['it', 'finance'], ['operations', 'support']] as const;
@@ -50,7 +53,7 @@ export const MEETING: ({ far: boolean } & Point)[] = [
   { far: false, ...chair('meeting', 189, 170) }, { far: false, ...chair('meeting', 137, 170) }, { far: false, ...chair('meeting', 245, 170) },
   { far: true, ...chair('meeting', 189, 105) }, { far: true, ...chair('meeting', 137, 105) }, { far: true, ...chair('meeting', 245, 105) },
 ];
-const MEETING_ORDER = ['ceo', 'operations', 'salla', 'support', 'finance', 'social', 'it', 'creative', 'marketing', 'pm', 'hr'];
+const MEETING_ORDER = ['ceo', 'operations', 'salla', 'support', 'finance', 'social', 'it', 'creative', 'marketing', 'pm', 'hr', 'orders', 'care'];
 
 export type Pose = 'desk' | 'stand' | 'chair-near' | 'chair-far';
 export interface Spot extends Point { pose: Pose; room: RoomId | null }
@@ -61,7 +64,7 @@ export function spotFor(id: string, state: EmployeeState, attending: string[]): 
   if (state === 'in_meeting') {
     const i = MEETING_ORDER.filter((x) => attending.includes(x)).indexOf(id), seat = MEETING[i];
     if (seat) return { x: seat.x, y: seat.y, pose: seat.far ? 'chair-far' : 'chair-near', room: 'meeting' };
-    return { x: roomById.meeting.x + 60 + (i - MEETING.length) * 62, y: 232, pose: 'stand', room: 'meeting' };
+    return { x: roomById.meeting.x + 60 + (i - MEETING.length) * 50, y: 232, pose: 'stand', room: 'meeting' };
   }
   if (state === 'available') return { ...BREAK[id], pose: 'stand', room: null };
   if (state === 'needs_approval' || state === 'blocked') return { x: d.x + 34, y: roomById[d.room].y + roomById[d.room].h - 2, pose: 'stand', room: d.room };

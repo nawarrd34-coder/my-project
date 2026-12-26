@@ -50,7 +50,18 @@ Keep a copy of `HQ_ENCRYPTION_KEY` outside the host, for example in a password m
 
 The first runs read the last 180 days, newest first (30 to 1095 days, Settings > Rules). After that, webhooks bring changes as they happen, and each run re-reads the last 3 days and older open orders in case a webhook was missed. A late or partial webhook is never trusted: the order is read again from Salla.
 
-Check Settings > Rules > How Salla statuses are read. In particular, `completed` (تم التنفيذ) counts as **Ready**, not as delivered. Change it there if your store uses it for orders the customer has received. Salla doesn't say since when an order has had its status, so for orders that were already in progress the delay clock starts at the first sync.
+### The digital order workflow
+
+| In Salla | In the headquarters | What happens by itself |
+|---|---|---|
+| مراجعة طلب (`under_review`) | Under review | A review task opens. It becomes a late order after the time set in the rules |
+| قيد التنفيذ (`in_progress`) | In progress | The review task closes and a task for the work opens, for the assigned employee |
+| تم التنفيذ (`completed`) | Completed | The work task closes. Completion date, employee, value and duration are kept |
+| Cancelled or refunded | Cancelled, Refunded | Open tasks close, and the figures and saved reports are corrected |
+
+Employee, progress, expected date and internal notes live only in the headquarters. Salla has no field for them. **Start work** and **Mark as completed** change the order in Salla: the owner's press is the approval, everyone else's becomes a request. The headquarters then reads the order again and shows the new status only if Salla shows it too.
+
+Shipping statuses are not used. If Salla ever sends one, it counts as completed. Change any of this under Settings > Rules > How Salla statuses are read. Start and completion times come from Salla's status history. Where Salla has none, the order says "Date not stated" and is left out of the average duration.
 
 ## From a test account to the real one
 
@@ -69,6 +80,8 @@ WhatsApp messages that arrive before the choice is made are stored and processed
 4. In the Meta app, WhatsApp > Configuration: callback `https://YOUR-DOMAIN/api/webhooks/whatsapp`, the same verify token, and subscribe to `messages`.
 5. Press **Connect and test**. This also subscribes the app to the account's messages.
 6. Send a message to the number. It should appear within seconds.
+
+**OPEN WHATSAPP** in the office only opens WhatsApp Web, or the WhatsApp app on a phone. You sign in there. The headquarters never asks for a WhatsApp password and can't see that window. A message counts as unread until someone opens the conversation in the headquarters or replies from either place. Opening a chat on the phone doesn't clear it, because Meta doesn't report that.
 
 **The current number stays in the phone app.** It is connected through a Meta partner, not with the steps above: follow [Keep the current WhatsApp Business number](WHATSAPP-COEXISTENCE.md). The steps above are for a number that lives only in the headquarters, or for Meta's free test number. A number that is already used on WhatsApp would have to be [deleted there first](https://developers.facebook.com/documentation/business-messaging/whatsapp/business-phone-numbers/phone-numbers), so never use them for the current one.
 

@@ -4,9 +4,10 @@ import type { Workspace } from '../types';
 
 export const OperationsSettings = z.object({
   delayNewHours: z.number().min(1).max(720).default(24),
+  /** For orders in progress without an expected completion date of their own. */
   delayInProgressHours: z.number().min(1).max(720).default(48),
-  delayReadyHours: z.number().min(1).max(720).default(24),
-  delayShippedHours: z.number().min(1).max(2160).default(168),
+  /** An order's expected completion date counts as close from this many hours before. */
+  dueSoonHours: z.number().min(1).max(720).default(24),
   /** Orders whose payment the customer or the store still has to complete. */
   delayPaymentHours: z.number().min(1).max(720).default(12),
   /** How far back the first synchronisation reads. */

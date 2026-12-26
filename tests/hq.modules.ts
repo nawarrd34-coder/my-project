@@ -16,6 +16,7 @@ export * as tasks from '../src/hq/core/tasks';
 export * as tick from '../src/hq/agents/tick';
 export * as tiktok from '../src/hq/integrations/tiktok';
 export * as time from '../src/hq/core/time';
+export * as types from '../src/hq/types';
 export * as views from '../src/hq/core/views';
 export * as webhooks from '../src/hq/integrations/webhooks';
 export * as whatsapp from '../src/hq/integrations/whatsapp';

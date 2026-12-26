@@ -2,7 +2,7 @@ import { Application, Assets, Container, Graphics, Rectangle, RenderTexture, Spr
 import type { EmployeeState, Provider, RoomId } from '../types';
 import { chatsBetween, clampCamera, DESK, overviewCamera, pathBetween, ROOMS, roomAt, roomById, roomCamera, SMALL_TALK, spotFor, WORLD, type Camera, type Point, type Region, type Spot } from './world';
 
-export interface SceneEmployee { id: string; state: EmployeeState }
+export interface SceneEmployee { id: string; state: EmployeeState; activity?: { kind: string } | null }
 export interface SceneData { employees: SceneEmployee[]; providers: Partial<Record<Provider, 'live' | 'stale' | 'none' | 'error'>>; meeting: boolean }
 export interface SceneCallbacks {
   onRoom(id: RoomId): void;
@@ -14,9 +14,11 @@ export interface SceneCallbacks {
 }
 
 interface Actor {
-  id: string; body: Sprite; bubble: Sprite; shadow: Graphics; state: EmployeeState; spot: Spot; path: Point[]; x: number; y: number; t: number; cheer: number;
+  id: string; body: Sprite; bubble: Sprite; shadow: Graphics; state: EmployeeState; doing: string | null; spot: Spot; path: Point[]; x: number; y: number; t: number; cheer: number;
 }
 const BUBBLE: Partial<Record<EmployeeState, string>> = { needs_approval: 'icon/ask', blocked: 'icon/alert', offline: 'icon/sleep', in_meeting: 'icon/chat' };
+/** Shown above someone at work, only while the records say so. */
+const DOING: Record<string, string> = { replying: 'icon/chat', incoming: 'icon/chat', unresolved: 'icon/alert', late: 'icon/alert', completed: 'icon/ok' };
 const SPEED = 118; // world px per second
 
 /** Light map: the building at a quarter of its size, multiplied over the scene when the lights are off. */
@@ -197,13 +199,13 @@ export class HqScene {
       if (!a) {
         const body = new Sprite(), bubble = new Sprite(), shadow = new Graphics().ellipse(0, 0, 15, 4).fill({ color: '#160c26', alpha: 0.35 });
         body.anchor.set(0.5, 1); bubble.anchor.set(0.5, 1); this.people.addChild(shadow, body); this.icons.addChild(bubble);
-        a = { id: e.id, body, bubble, shadow, state: e.state, spot, path: [], x: spot.x, y: spot.y, t: (e.id.length * 7) % 5, cheer: 0 };
+        a = { id: e.id, body, bubble, shadow, state: e.state, doing: null, spot, path: [], x: spot.x, y: spot.y, t: (e.id.length * 7) % 5, cheer: 0 };
         this.actors.set(e.id, a);
       } else if (a.spot.x !== spot.x || a.spot.y !== spot.y || a.spot.pose !== spot.pose) {
         if (instant || this.reduced) { a.x = spot.x; a.y = spot.y; a.path = []; }
         else a.path = pathBetween(a.path.length ? { x: a.x, y: a.y, pose: 'stand', room: null } : a.spot, spot);
       }
-      a.state = e.state; a.spot = spot;
+      a.state = e.state; a.doing = e.activity?.kind ?? null; a.spot = spot;
     }
   }
   /** A task was just completed by this employee. */
@@ -234,7 +236,7 @@ export class HqScene {
     if (seatedFar) { y = a.y + 8; bubbleY = y - 50; }
     a.body.position.set(Math.round(a.x), Math.round(y)); a.body.alpha = alpha; a.body.zIndex = a.y;
     a.shadow.visible = a.path.length > 0 || a.spot.pose === 'stand'; a.shadow.position.set(a.x, a.y - 2); a.shadow.zIndex = a.y - 1;
-    const icon = a.cheer > 0 ? 'icon/ok' : a.path.length ? null : BUBBLE[a.state];
+    const icon = a.cheer > 0 ? 'icon/ok' : a.path.length ? null : BUBBLE[a.state] ?? (a.state === 'working' && a.doing ? DOING[a.doing] : null);
     a.bubble.visible = !!icon;
     if (icon) { a.bubble.texture = f[icon]; a.bubble.scale.set(1.25); a.bubble.position.set(a.x + (a.state === 'offline' ? 16 : 0), bubbleY + (this.reduced ? 0 : Math.sin(a.t * 3) * 2)); }
     const g = this.glow.get(a.id)!, on = a.state === 'working' && !a.path.length;
