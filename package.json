@@ -9,6 +9,7 @@
     "start": "next start",
     "typecheck": "tsc --noEmit",
     "test": "node --import tsx --test tests/*.test.ts",
+    "hq:local": "node scripts/hq-local.mjs",
     "hq:password": "tsx scripts/hq-password.ts",
     "hq:company": "tsx scripts/hq-company.ts",
     "psi:local": "node scripts/local-psi-server.mjs"

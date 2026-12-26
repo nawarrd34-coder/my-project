@@ -5,13 +5,14 @@ The headquarters lives at `/hq`. The Business Health Check stays where it was, a
 ## Try it on your computer
 
 ```bash
-npm install
-npm run dev
+npm run hq:local
 ```
+
+It installs, builds and starts the headquarters for this computer only. It also runs in a private GitHub Codespace, without installing anything: [the local test version](LOCAL-TEST.md). To change the code while it runs, use `npm install` and `npm run dev` instead.
 
 Open `http://localhost:3000/hq`, create the owner account, then choose **Switch to demo workspace** in the account menu. The demo has generated orders, conversations and videos, and a **Simulate an event** button. Demo and live data share the same tables but never mix: every row carries its workspace, and every query filters on it.
 
-Without `DATABASE_URL`, development keeps its data in `.data/hq`.
+Without `DATABASE_URL`, both keep their data in `.data/hq`. Only one of them can have it open at a time.
 
 ## Deploy, step by step
 

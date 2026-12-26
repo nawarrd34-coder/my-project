@@ -22,8 +22,12 @@ export class HttpError extends Error {
 export async function hasUsers() {
   return !!(await one('select 1 from hq.users where company_id = $1 limit 1', [FIRST]));
 }
+/** HQ_EMBEDDED_DB marks the local test version (scripts/hq-local.mjs), which listens on this computer only unless asked otherwise. */
+const local = () => process.env.HQ_EMBEDDED_DB === '1';
 /** In production the first owner account needs HQ_SETUP_TOKEN, so a stranger can't claim a fresh deployment. */
-export const setupTokenRequired = () => process.env.NODE_ENV === 'production' && process.env.HQ_EMBEDDED_DB !== '1';
+export const setupTokenRequired = () => process.env.NODE_ENV === 'production' && (!local() || !!process.env.HQ_SETUP_TOKEN?.trim());
+/** Unencrypted only for the local version on http://localhost, where a Secure cookie would never come back. */
+export const secureCookie = () => process.env.NODE_ENV === 'production' && (!local() || !!process.env.HQ_PUBLIC_URL?.startsWith('https://'));
 
 export async function createOwner(input: { name: string; email: string; password: string; setupToken?: string }) {
   if (setupTokenRequired()) {
@@ -79,7 +83,7 @@ export async function startSession(userId: string) {
   await q(`insert into hq.sessions (token_hash, user_id, workspace, expires_at) values ($1,$2,$3, now() + interval '${DAYS} days')`, [sha256(t), userId, workspaceOf(u!.company_id, 'live')]);
   (await cookies()).set(SESSION_COOKIE, t, {
     httpOnly: true, sameSite: 'lax', path: '/', maxAge: DAYS * 86400,
-    secure: process.env.NODE_ENV === 'production' && process.env.HQ_EMBEDDED_DB !== '1',
+    secure: secureCookie(),
   });
 }
 export async function endSession() {
@@ -122,12 +126,13 @@ export async function withSession(perm: Permission | null, fn: (s: Session) => P
   } catch (e) { return onError(e); }
 }
 
-/** Cookies are SameSite=Lax; this also rejects cross-origin POSTs outright. */
+/** Cookies are SameSite=Lax; this also rejects cross-origin POSTs outright. The site's own address counts even when a proxy hides it from us. */
 export function assertSameOrigin(req: Request) {
   const origin = req.headers.get('origin');
-  const host = req.headers.get('x-forwarded-host') ?? req.headers.get('host');
-  if (origin && new URL(origin).host !== host) throw new HttpError(403, 'Cross-origin request refused.');
+  if (!origin || origin === home()) return;
+  if (new URL(origin).host !== (req.headers.get('x-forwarded-host') ?? req.headers.get('host'))) throw new HttpError(403, 'Cross-origin request refused.');
 }
+const home = () => { try { return new URL(process.env.HQ_PUBLIC_URL!.trim()).origin; } catch { return null; } };
 
 export function errorResponse(err: unknown): Response {
   if (err instanceof HttpError) return Response.json({ error: err.message }, { status: err.status });

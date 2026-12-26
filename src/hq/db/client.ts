@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { workspaceOf } from '../workspace';
+import { claimFolder } from './folder';
 import { MIGRATIONS } from './migrations';
 
 /**
@@ -84,8 +85,11 @@ async function openPostgres(url: string): Promise<Engine> {
 
 async function openEmbedded(dir: string | undefined): Promise<Engine> {
   const { PGlite } = await import('@electric-sql/pglite');
+  const release = dir ? claimFolder(dir) : null;
   if (dir) mkdirSync(dir, { recursive: true });
-  const pg = await PGlite.create(dir);
+  const pg = await PGlite.create(dir).catch((e) => { release?.(); throw e; });
+  // Closing the local version: an open browser tab keeps its live connection, and the server would wait for it for ever.
+  if (dir) for (const sig of ['SIGINT', 'SIGTERM'] as const) process.once(sig, () => void pg.close().catch(() => {}).finally(() => process.exit(0)));
   type Runner = Pick<typeof pg, 'query'>;
   const wrap = (r: Runner): Db => ({
     q: async <T,>(text: string, params: unknown[] = []) => (await r.query<T>(text, params)).rows,

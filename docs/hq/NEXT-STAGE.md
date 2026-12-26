@@ -73,6 +73,8 @@ A free project is paused after about a week with little use, and it has no autom
 
 ### Vercel (test site)
 
+> **On hold since 26 December 2026.** The Pro trial asked for a payment card. Until the owner decides about hosting, testing goes on in [the local test version](LOCAL-TEST.md), which costs nothing and is private.
+
 Use the **Pro** plan: 20 US dollars a month with one seat. The free plan is for personal or non-commercial use only, by Vercel's terms.
 
 Pressing **Deploy** during the import puts code online at once. So the protection comes first:

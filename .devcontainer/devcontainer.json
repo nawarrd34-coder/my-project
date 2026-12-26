@@ -1,0 +1,12 @@
+{
+  // A private test version in GitHub Codespaces: docs/hq/LOCAL-TEST.md
+  "name": "YouthStudio headquarters (test)",
+  "image": "mcr.microsoft.com/devcontainers/typescript-node:22",
+  "hostRequirements": { "cpus": 2, "memory": "8gb" },
+  "updateContentCommand": "npm run hq:local -- --build-only",
+  "postAttachCommand": "npm run hq:local",
+  // Forwarded ports are private to the owner of the codespace. Leave it that way.
+  "forwardPorts": [3000],
+  "portsAttributes": { "3000": { "label": "Headquarters", "onAutoForward": "notify" } },
+  "otherPortsAttributes": { "onAutoForward": "ignore" }
+}
