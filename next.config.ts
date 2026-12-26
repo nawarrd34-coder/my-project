@@ -17,7 +17,7 @@ const nextConfig: NextConfig = {
   // development-only double mount would then find lost.
   reactStrictMode: false,
   // Headless Chromium (PDF rendering) must stay external to the server bundle.
-  serverExternalPackages: ['puppeteer-core', '@sparticuz/chromium'],
+  serverExternalPackages: ['puppeteer-core', '@sparticuz/chromium', '@electric-sql/pglite'],
   // Fonts and the brand mark are read from disk when the PDF is rendered.
   outputFileTracingIncludes: {
     // @sparticuz/chromium reads its compressed browser from bin/ at runtime; the file
@@ -25,7 +25,13 @@ const nextConfig: NextConfig = {
     '/api/report/pdf': ['./assets/fonts/*.woff2', './public/brand/*.png', './node_modules/@sparticuz/chromium/bin/**'],
   },
   async headers() {
-    return [{ source: '/:path*', headers: securityHeaders }];
+    return [
+      { source: '/:path*', headers: securityHeaders },
+      // Pages can't be framed, re-based or made to post elsewhere. API answers set their own policy.
+      { source: '/((?!api/).*)', headers: [{ key: 'Content-Security-Policy', value: "base-uri 'self'; object-src 'none'; frame-ancestors 'none'; form-action 'self'" }] },
+      // Customer data and company figures never stay in a browser or proxy cache.
+      { source: '/api/hq/:kind(state|data|actions|auth)/:rest*', headers: [{ key: 'Cache-Control', value: 'private, no-store' }] },
+    ];
   },
 };
 

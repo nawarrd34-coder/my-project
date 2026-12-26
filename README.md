@@ -13,6 +13,10 @@ URL and the app:
 - turns everything into **business recommendations** in six groups, each with where, evidence, why it matters, the fix, priority and effort;
 - gives a downloadable **PDF** of the same 12-section report, in Arabic (default, RTL) or English.
 
+## Headquarters (`/hq`)
+
+The same project also holds the YouthStudio headquarters: a pixel-art office connected to Salla, WhatsApp Business and TikTok, with tasks, approvals, meetings and reports. It has its own sign-in and its own code in `src/hq`. Setup, credentials and webhook addresses: [docs/hq/SETUP.md](docs/hq/SETUP.md).
+
 ## Run locally
 
 ```bash

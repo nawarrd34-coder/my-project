@@ -1,3 +1,5 @@
+import { analyzeHtml } from '../src/features/audit/onpage';
+import { load, tryLoad } from '../src/lib/html';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { assertSafeUrl, isPublicAddress, parseUserUrl, UrlSafetyError } from '../src/lib/security/ssrf';
@@ -71,4 +73,15 @@ test('noindex detection ignores unrelated directives', () => {
   assert.equal(isNoindex('index, follow, max-image-preview:none'), false);
   assert.equal(isNoindex('max-snippet:-1'), false);
   assert.equal(isNoindex(''), false);
+});
+
+test('a page nested far deeper than any browser allows is refused quickly, normal and very wide pages are read', () => {
+  const t = Date.now();
+  assert.throws(() => load('<div>'.repeat(40_000)), /nested too deeply/);
+  assert.throws(() => analyzeHtml('<b><i>'.repeat(20_000), 'https://example.com/'), /nested too deeply/);
+  assert.ok(Date.now() - t < 1000, `took ${Date.now() - t} ms`);
+  assert.equal(tryLoad('<div>'.repeat(40_000)), null);
+  assert.equal(load('<div>'.repeat(400) + '<a href="/x">deep</a>')('a').text(), 'deep');
+  assert.equal(load('<ul>' + '<li><p>x<br><img src=a>'.repeat(5_000) + '</ul>')('li').length, 5_000);
+  assert.equal(load('<table>' + '<tr><td>1'.repeat(5_000))('td').length, 5_000);
 });
