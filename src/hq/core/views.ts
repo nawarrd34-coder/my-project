@@ -111,7 +111,7 @@ export async function orderView(s: Session, id: string) {
     q<{ id: string; number: number; question: string }>(`select id, number, approval->>'question' as question from hq.tasks where workspace = $1 and entity_type = 'order' and entity_id = $2 and status = 'needs_approval' order by created_at`, [ws, id]),
   ]);
   const write = can(s.role, 'orders.write');
-  return { order: orderOut(iso(o), pii, new Map(late.map((x) => [x.id, x.late])), set.dueSoonHours), notes, people: write ? people : [], waiting, canWrite: write, canApply: write && can(s.role, 'approvals.decide'), pii };
+  return { order: orderOut(iso(o), pii, new Map(late.map((x) => [x.id, x.late])), set.dueSoonHours), notes: pii ? notes : [], people: write ? people : [], waiting, canWrite: write, canApply: write && can(s.role, 'approvals.decide'), pii };
 }
 
 async function salla(s: Session, sp: URLSearchParams) {

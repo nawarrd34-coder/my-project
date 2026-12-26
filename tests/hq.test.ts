@@ -781,6 +781,13 @@ test('the team tracks an order: who, how far, until when, notes; Salla is not to
   assert.ok(await row(`select 1 from hq.audit_log where action = 'order.work' and target = '430'`));
 });
 
+test('internal notes and agent results stay with the roles that may see them', async () => {
+  const as = (role: string) => ({ ...owner, role }) as never;
+  for (const role of ['finance', 'operations']) { const v = (await m.views.orderView(as(role), '430'))!; assert.deepEqual(v.notes, [], role); assert.equal(v.pii, false); }
+  for (const role of ['ecommerce', 'support']) assert.equal((await m.views.orderView(as(role), '430'))!.notes.length, 1, role);
+  for (const role of ['owner', 'social', 'finance', 'it']) assert.ok((await m.views.stateView(as(role))).employees.every((e) => !('lastRunSummary' in e)), role);
+});
+
 test('an order past its expected date alerts the person responsible; moving the date withdraws the alert', async () => {
   const id = (await row<{ id: string }>(`select id from hq.users where name = 'Lama'`)).id;
   await act('order.work', { orderId: '430', dueAt: ago(3).toISOString() });

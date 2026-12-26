@@ -60,7 +60,7 @@ export interface EmployeeView {
   id: string; name: string; role: string; department: string; room: string; kind: 'agent' | 'person';
   state: EmployeeState; stateReason: string; activity: EmployeeActivity | null; linkedUser: string | null;
   currentTask: { id: string; number: number; title: string; started_at: string | null } | null;
-  open: number; needsApproval: number; completed7d: number; lastRunAt: string | null; lastRunSummary: string | null;
+  open: number; needsApproval: number; completed7d: number; lastRunAt: string | null;
 }
 
 export async function listEmployees(ws: Workspace): Promise<EmployeeView[]> {
@@ -79,8 +79,8 @@ export async function listEmployees(ws: Workspace): Promise<EmployeeView[]> {
         count(*) filter (where status = 'completed' and completed_at > now() - interval '7 days')::int as done,
         (array_agg(json_build_object('id', id, 'number', number, 'title', title, 'started_at', started_at) order by started_at desc) filter (where status = 'in_progress'))[1] as current
        from hq.tasks where workspace = $1 and assignee is not null group by assignee`, [ws]),
-    q<{ employee_id: string; running: boolean; at: string; summary: string | null }>(
-      `select distinct on (employee_id) employee_id, status = 'running' and started_at > now() - interval '5 minutes' as running, started_at as at, summary
+    q<{ employee_id: string; running: boolean; at: string }>(
+      `select distinct on (employee_id) employee_id, status = 'running' and started_at > now() - interval '5 minutes' as running, started_at as at
        from hq.agent_runs where workspace = $1 order by employee_id, started_at desc`, [ws]),
     q(`select 1 from hq.meetings where workspace = $1 and status = 'running' limit 1`, [ws]),
     q<{ who: string | null; answered: number; unanswered: number; overdue: number; escalated: number; last_in: string | null }>(`select assigned_to as who, count(*) filter (where waiting_since is null and last_out_at is not null)::int as answered, count(*) filter (where waiting_since is not null)::int as unanswered, count(*) filter (where waiting_since < now() - make_interval(mins => $2::int))::int as overdue, count(*) filter (where escalated)::int as escalated, max(last_in_at) filter (where waiting_since is not null) as last_in
@@ -123,7 +123,7 @@ export async function listEmployees(ws: Workspace): Promise<EmployeeView[]> {
     return {
       id: r.id, name: e?.name ?? r.name, role: rosterById[r.id].role, department: r.department, room: r.room, kind: r.kind, state,
       stateReason: reason[state], activity, linkedUser: e?.user_name ?? null, currentTask: t?.current ?? null, open: t?.open ?? 0,
-      needsApproval: t?.needs ?? 0, completed7d: t?.done ?? 0, lastRunAt: run?.at ?? null, lastRunSummary: run?.summary ?? null,
+      needsApproval: t?.needs ?? 0, completed7d: t?.done ?? 0, lastRunAt: run?.at ?? null,
     };
   });
 }

@@ -157,7 +157,7 @@ function OrderDetail({ id }: { id: string }) {
         {canWrite && open && <Form label="Save date" kind="soft" reset={false} onSave={(v) => work({ dueAt: v.due ? new Date(`${v.due}:00+03:00`).toISOString() : null }, 'Saved.')}><Field label="Expected completion, Riyadh time"><input key={o.due_at} name="due" type="datetime-local" defaultValue={field(o.due_at)} /></Field></Form>}
       </Card>
       <Card title="Internal notes" aside={<span className="hq-copy dim">Only our team sees these</span>}>
-        {data.notes.length ? <ul className="hq-log notes">{data.notes.map((n, i) => <li key={i}><time title={stamp(n.at)}>{ago(n.at)}</time><div><b>{n.author}</b><p dir="auto">{n.body}</p></div></li>)}</ul> : <Empty>No notes yet.</Empty>}
+        {data.notes.length ? <ul className="hq-log notes">{data.notes.map((n, i) => <li key={i}><time title={stamp(n.at)}>{ago(n.at)}</time><div><b>{n.author}</b><p dir="auto">{n.body}</p></div></li>)}</ul> : <Empty>{data.pii ? 'No notes yet.' : 'Notes are hidden for your role.'}</Empty>}
         {canWrite && <Form label="Add note" kind="soft" onSave={async (v) => { const r = await act('order.note', { orderId: id, note: v.note }); void reload(); return r; }}><Field label="New note"><textarea name="note" rows={2} required maxLength={2000} dir="auto" /></Field></Form>}
       </Card>
     </div></div>
