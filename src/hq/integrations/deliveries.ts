@@ -1,6 +1,7 @@
 import { checkConversations, checkOrders } from '../agents/rules';
 import { isActive } from '../core/company';
 import { safeEqual } from '../core/crypto';
+import { alertDevices } from '../core/push';
 import { asCompany } from '../db/client';
 import { workspaceOf } from '../workspace';
 import { credentials, getIntegration } from './store';
@@ -31,7 +32,7 @@ export const salla = (req: Request, company: string, defer: Defer) => deliver('s
   const body = parse(raw);
   if (!body) return new Response('Bad JSON', { status: 400 });
   const id = await receive(ws, 'salla', raw, body);
-  if (id) defer(() => asCompany(company, async () => { if (await processEvent(id)) await checkOrders(ws); }));
+  if (id) defer(() => asCompany(company, async () => { if (await processEvent(id)) { await checkOrders(ws); await alertDevices(ws); } }));
   return Response.json({ received: true, duplicate: !id });
 });
 
@@ -42,7 +43,7 @@ export const whatsapp = (req: Request, company: string, key: string | null, defe
   const body = parse(raw);
   if (!body) return new Response('Bad JSON', { status: 400 });
   const id = await receive(ws, 'whatsapp', raw, body);
-  if (id) defer(() => asCompany(company, async () => { if (await processEvent(id)) { await checkConversations(ws); await saveMedia(ws); } }));
+  if (id) defer(() => asCompany(company, async () => { if (await processEvent(id)) { await checkConversations(ws); await alertDevices(ws); await saveMedia(ws); } }));
   return Response.json({ received: true });
 });
 

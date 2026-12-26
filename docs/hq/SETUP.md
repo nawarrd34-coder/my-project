@@ -109,7 +109,13 @@ To open it like an app: on an iPhone, Safari > **Share > Add to Home Screen**; o
 
 The bell (or **Alerts** on a phone) collects decisions that wait, new orders, unanswered customers, late orders and tasks, low stock, system problems and finished reports. Each person sees only what their role can open, and chooses per kind in **Settings > Notifications**: *Alert me*, *Only in the list* or *Off*, with quiet hours in Riyadh time.
 
-**This device** adds notifications from the phone or computer itself while the headquarters is open in the background. Nothing is sent to a device where it is fully closed; that needs a push service, which is not built yet.
+**This device** adds alerts from the phone or computer itself, also while the headquarters is closed. Turn it on once on each device, then press **Send a test alert**.
+
+- On an iPhone or iPad, first add the headquarters to the home screen (**Share > Add to Home Screen**) and open it from there. Other browsers work directly.
+- An alert names the kind of event and how many are open, never a customer, because others can read a locked screen.
+- It follows the same role, choices and quiet hours. It stops when the person signs out on that device, or their account is switched off.
+- It is sent as soon as Salla or WhatsApp delivers something, or a colleague asks for a decision. Everything else is found by the background work, every 15 minutes on a host. Only the live workspace sends alerts, never the demo.
+- The message is encrypted for that one device and goes through its browser maker (Google, Apple, Mozilla or Microsoft), which is free and needs no account or key. The server has to be able to reach them.
 
 ## The assistant
 

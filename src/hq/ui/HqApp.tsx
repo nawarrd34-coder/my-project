@@ -5,7 +5,7 @@ import { can as roleCan } from '../core/permissions';
 import type { HqScene } from '../scene/HqScene';
 import { ROOMS, type Region } from '../scene/world';
 import type { RoomId } from '../types';
-import { ago, compact, date, deviceNotify, getJson, PHONE, HqContext, markOf, num, pct, time, useHq as useCtx, type Hq, type HqState, type Toast } from './client';
+import { ago, compact, connectDevice, date, deviceAlerts, deviceNotify, disconnectDevice, getJson, PHONE, HqContext, markOf, num, pct, time, useHq as useCtx, type Hq, type HqState, type Toast } from './client';
 import { Btn, Delta, Icon, Tag, type IconName } from './kit';
 import { AlertsView } from './alerts';
 import { AssistantView } from './assistant';
@@ -78,6 +78,8 @@ export function HqApp({ initial, overview, onPhone }: { initial: HqState; overvi
   }, [fresh, toast, state.company.name]);
 
   useEffect(() => { opening.current = false; }, []);
+  // A device's alerts belong to a sign-in, and browsers change its address now and then: tell the server again each time the headquarters opens.
+  useEffect(() => { if (deviceAlerts()) void connectDevice().catch(() => {}); }, []);
   useEffect(() => { const s = navigator.serviceWorker; if (!s) return; const f = (e: MessageEvent) => { if (typeof e.data?.to === 'string') go(e.data.to); }; s.addEventListener('message', f); return () => s.removeEventListener('message', f); }, [go]);
   useEffect(() => { const n = search.get('notice'); if (n) { toast('info', n); window.history.replaceState(null, '', '/hq/settings'); } }, [search, toast]);
   useEffect(() => { const k = (e: KeyboardEvent) => { if (e.key === 'Escape' && !/INPUT|TEXTAREA|SELECT/.test((e.target as HTMLElement).tagName) && path.length) go(path.length > 1 ? path[0] : outside.current); }; addEventListener('keydown', k); return () => removeEventListener('keydown', k); }, [path, go]);
@@ -222,7 +224,7 @@ function Top({ lost }: { lost: string | null }) {
       {open && <div className="hq-menu"><p><b dir="auto">{state.user.name}</b><small>{state.user.email}</small><small>{state.user.role} · {state.workspace} workspace</small></p>
         <Btn kind="ghost" icon="refresh" run={async () => { if ((await act('workspace.switch', { to })) !== undefined) location.assign('/hq'); }}>Switch to {to} workspace</Btn>
         <Btn kind="ghost" icon="settings" run={() => { setOpen(false); go('settings?tab=account'); }}>Account</Btn>
-        <Btn kind="ghost" icon="logout" run={async () => { await fetch('/api/hq/auth', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"do":"logout"}' }); location.assign('/hq/login'); }}>Sign out</Btn></div>}
+        <Btn kind="ghost" icon="logout" run={async () => { await disconnectDevice(); await fetch('/api/hq/auth', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"do":"logout"}' }); location.assign('/hq/login'); }}>Sign out</Btn></div>}
     </div>
   );
 }

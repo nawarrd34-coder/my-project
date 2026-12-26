@@ -53,12 +53,57 @@ export function useLive<T>(path: string | null, topics: string[], first: T | nul
 /** A phone, held either way. hq.css has the same condition. */
 export const PHONE = '(max-width: 759px), (max-height: 480px) and (pointer: coarse)';
 
-export const NOTIFY_KEY = 'hq-notify';
-/** Phones only show a notification through a service worker, so it is registered before the first one. */
-export const deviceNotifyReady = async () => { if ('serviceWorker' in navigator) await navigator.serviceWorker.register('/hq/sw.js'); };
-/** Shows a notification on this device, if its owner turned that on here. */
+/* ---------- alerts on this device ---------- */
+const NOTIFY_KEY = 'hq-notify';
+/** 'closed': also while the headquarters is closed. 'open': only while it is open in the background, in browsers without a push service. */
+export type DeviceAlerts = 'closed' | 'open' | null;
+export const deviceAlerts = (): DeviceAlerts => { const v = localStorage.getItem(NOTIFY_KEY); return !v || !('Notification' in window) || Notification.permission !== 'granted' ? null : v === 'closed' ? 'closed' : 'open'; };
+const quietly = async <T,>(action: string, input: unknown): Promise<T> => {
+  const r = await fetch('/api/hq/actions', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action, input }) }), b = await r.json().catch(() => null);
+  if (!r.ok) throw new Error(b?.error ?? `The server answered ${r.status}.`);
+  return b.result as T;
+};
+const raw = (key: string) => Uint8Array.from(atob(key.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
+/** `/hq` itself lies outside the worker's folder, so the browser's own `ready` would wait for ever there. */
+const active = (w: ServiceWorkerRegistration) => new Promise<void>((ok, no) => {
+  const n = w.active ?? w.installing ?? w.waiting;
+  if (!n) return no(new Error('The browser could not start alerts. Reload the page and try again.'));
+  const check = () => { if (n.state === 'activated' || w.active) ok(); else if (n.state === 'redundant') no(new Error('The browser could not start alerts. Reload the page and try again.')); };
+  n.addEventListener('statechange', check); check();
+});
+/** Registers this device with its browser's push service and with the person signed in. Phones only show a notification through a service worker. */
+export async function connectDevice(): Promise<'closed' | 'open'> {
+  let kind: 'closed' | 'open' = 'open';
+  if ('serviceWorker' in navigator) {
+    const w = await navigator.serviceWorker.register('/hq/sw.js');
+    if ('PushManager' in window) {
+      await active(w);
+      const want = raw((await quietly<{ key: string }>('push.key', {})).key);
+      let sub = await w.pushManager.getSubscription();
+      const has = sub?.options.applicationServerKey; // another company's key, or one from before the database was replaced
+      if (sub && has && !(has.byteLength === want.length && new Uint8Array(has).every((b, i) => b === want[i]))) { await sub.unsubscribe(); sub = null; }
+      sub ??= await w.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: want });
+      const { endpoint, keys } = sub.toJSON();
+      await quietly('push.on', { endpoint, keys }); kind = 'closed';
+    }
+  }
+  localStorage.setItem(NOTIFY_KEY, kind);
+  return kind;
+}
+const subscription = async () => (await navigator.serviceWorker?.getRegistration('/hq/'))?.pushManager?.getSubscription() ?? null;
+export async function disconnectDevice() {
+  localStorage.removeItem(NOTIFY_KEY);
+  const sub = await subscription().catch(() => null);
+  if (sub) { await quietly('push.off', { endpoint: sub.endpoint }).catch(() => {}); await sub.unsubscribe().catch(() => {}); }
+}
+export async function testDevice() {
+  const sub = await subscription();
+  if (!sub) throw new Error('This device is not registered. Turn alerts on again.');
+  await quietly('push.test', { endpoint: sub.endpoint });
+}
+/** Shows a notification from the open page, on a device that gets none from a push service. */
 export async function deviceNotify(title: string, body: string, to: string) {
-  if (!('Notification' in window) || Notification.permission !== 'granted' || localStorage.getItem(NOTIFY_KEY) !== '1') return;
+  if (deviceAlerts() !== 'open') return;
   const o = { body, icon: '/hq/icon-192.png', tag: 'hq', data: { to } }, w = await navigator.serviceWorker?.getRegistration('/hq/').catch(() => undefined);
   if (w) return w.showNotification(title, o);
   const n = new Notification(title, o); n.onclick = () => { window.focus(); window.history.pushState(null, '', `/hq/${to}`); n.close(); };

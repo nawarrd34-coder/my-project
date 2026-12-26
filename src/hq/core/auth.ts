@@ -1,3 +1,4 @@
+import { isIP } from 'node:net';
 import { cookies } from 'next/headers';
 import { asCompany, asSystem, one, q, tx } from '../db/client';
 import { companyOf, FIRST, workspaceOf } from '../workspace';
@@ -130,7 +131,10 @@ export async function withSession(perm: Permission | null, fn: (s: Session) => P
 export function assertSameOrigin(req: Request) {
   const origin = req.headers.get('origin');
   if (!origin || origin === home()) return;
-  if (new URL(origin).host !== (req.headers.get('x-forwarded-host') ?? req.headers.get('host'))) throw new HttpError(403, 'Cross-origin request refused.');
+  const o = new URL(origin);
+  // A website can point its own name at this computer, and would then pass as the same place. It can't do that with localhost or a bare address.
+  if ((local() || process.env.NODE_ENV !== 'production') && o.hostname !== 'localhost' && !isIP(o.hostname.replace(/^\[|\]$/g, ''))) throw new HttpError(403, 'Cross-origin request refused.');
+  if (o.host !== (req.headers.get('x-forwarded-host') ?? req.headers.get('host'))) throw new HttpError(403, 'Cross-origin request refused.');
 }
 const home = () => { try { return new URL(process.env.HQ_PUBLIC_URL!.trim()).origin; } catch { return null; } };
 

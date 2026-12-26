@@ -34,7 +34,7 @@ export async function announce(ws: Workspace, t: Task) {
   await put(ws, kind, t.id);
 }
 async function put(ws: Workspace, kind: Kind, taskId: string) {
-  const n = await one<{ id: string }>(`insert into hq.notifications (workspace, kind, task_id) values ($1,$2,$3::uuid) on conflict (workspace, task_id, kind) do update set at = now() returning id`, [ws, kind, taskId]);
+  const n = await one<{ id: string }>(`insert into hq.notifications (workspace, kind, task_id) values ($1,$2,$3::uuid) on conflict (workspace, task_id, kind) do update set at = now(), pushed_at = null returning id`, [ws, kind, taskId]);
   await q('delete from hq.notification_reads where workspace = $1 and notification_id = $2::uuid', [ws, n!.id]); // asked again, so it is new again
 }
 /** Tasks whose date has passed. Orders and waiting customers have their own rules, which speak first. */
@@ -113,6 +113,18 @@ export async function notificationsView(s: Session): Promise<{ items: Item[]; un
      order by n.at desc limit 500`, [s.workspace, s.userId, kinds.join(','), dep ? dep.join(',') : null, s.role === 'owner' || s.role === 'manager']);
   const items = group(rows);
   return { items: items.slice(0, 80), unread: items.filter((x) => !x.read && !x.done).length, prefs, kinds: mine };
+}
+const ONE: Record<Kind, string> = { approval: 'A decision is waiting for you', new_order: 'A new order came in', unanswered: 'A customer is waiting for a reply', late: 'An order or a task is late', low_stock: 'A product is almost or fully sold out', system: 'There is a system problem', report: 'A report is ready' };
+/** For closed devices: one line for each kind that has something new, with how many are open altogether. No names, because a locked screen shows it. */
+export async function alertsFor(s: Session, fresh: Set<string>): Promise<{ kind: Kind; body: string; to: string }[]> {
+  const { items, prefs } = await notificationsView(s);
+  if (isQuiet(prefs.quiet)) return [];
+  const open = items.filter((x) => !x.read && !x.done && prefs.kinds[x.kind] === 'alert');
+  return KINDS.flatMap((kind) => {
+    const mine = open.filter((x) => x.kind === kind), n = mine.reduce((a, x) => a + x.count, 0);
+    if (!mine.some((x) => x.ids.some((id) => fresh.has(id)))) return [];
+    return [n === 1 ? { kind, body: ONE[kind], to: mine[0].to } : { kind, body: `${n} ${MANY[kind][0]}`, to: MANY[kind][1] }];
+  });
 }
 /** The number on the bell, and what is new enough to interrupt someone for. */
 export async function bell(s: Session) {

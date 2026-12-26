@@ -1,7 +1,7 @@
 'use client';
 import { useEffect, useState } from 'react';
 import type { Item, Kind, notificationsView } from '../core/notifications';
-import { ago, deviceNotifyReady, NOTIFY_KEY, useHq, useLive } from './client';
+import { ago, connectDevice, deviceAlerts, disconnectDevice, testDevice, useHq, useLive, type DeviceAlerts } from './client';
 import { Btn, Card, Empty, Field, Icon, Tabs, Tag, type IconName } from './kit';
 
 type Data = Awaited<ReturnType<typeof notificationsView>>;
@@ -44,13 +44,15 @@ export function NotifySettings() {
   </>;
 }
 function Device() {
-  const { toast } = useHq(), [on, setOn] = useState(false), [can, setCan] = useState(true);
-  useEffect(() => { setCan('Notification' in window); setOn(localStorage.getItem(NOTIFY_KEY) === '1' && 'Notification' in window && Notification.permission === 'granted'); }, []);
+  const { toast } = useHq(), [on, setOn] = useState<DeviceAlerts>(null), [can, setCan] = useState(true);
+  useEffect(() => { setCan('Notification' in window); setOn(deviceAlerts()); }, []);
+  const failed = (e: unknown) => toast('error', e instanceof Error && !(e instanceof DOMException) ? e.message : 'The push service of this browser did not answer. Try again later.');
   const flip = async () => {
-    if (on) { localStorage.removeItem(NOTIFY_KEY); setOn(false); return; }
+    if (on) { await disconnectDevice(); setOn(null); return; }
     if ((await Notification.requestPermission()) !== 'granted') return toast('error', 'The browser did not allow notifications.');
-    await deviceNotifyReady(); localStorage.setItem(NOTIFY_KEY, '1'); setOn(true); toast('ok', 'Notifications are on for this device.');
+    try { setOn(await connectDevice()); toast('ok', 'Alerts are on for this device.'); } catch (e) { failed(e); }
   };
-  return <Card title="This device"><p className="hq-copy">Alerts always appear inside the headquarters. This device can also show them while the headquarters is open in the background. When it is fully closed nothing is sent yet, so open it to see what is new.</p>
-    {can ? <div className="hq-row"><Btn kind={on ? 'soft' : 'main'} run={flip}>{on ? 'Turn off on this device' : 'Turn on for this device'}</Btn></div> : <p className="hq-copy warn">This browser has no notifications. On an iPhone, add the headquarters to the home screen first and open it from there.</p>}</Card>;
+  const test = async () => { try { await testDevice(); toast('ok', 'Sent. It should appear on this device in a few seconds.'); } catch (e) { failed(e); } };
+  return <Card title="This device" aside={<Tag tone={on ? 'ok' : ''}>{on ? 'On' : 'Off'}</Tag>}><p className="hq-copy">{on === 'closed' ? 'Alerts reach this device even when the headquarters is closed. They stop when you sign out here.' : on === 'open' ? 'This browser has no push service, so alerts only appear while the headquarters is open in the background.' : 'This device can show your alerts even when the headquarters is closed.'} They never show a customer’s name, because others can read a locked screen.</p>
+    {can ? <div className="hq-row wrap"><Btn kind={on ? 'soft' : 'main'} run={flip}>{on ? 'Turn off on this device' : 'Turn on for this device'}</Btn>{on === 'closed' && <Btn kind="ghost" icon="bell" run={test}>Send a test alert</Btn>}</div> : <p className="hq-copy warn">This browser has no notifications. On an iPhone, add the headquarters to the home screen first and open it from there.</p>}</Card>;
 }

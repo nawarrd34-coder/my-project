@@ -43,3 +43,19 @@ test('one folder is never opened by two servers at once', async () => {
   utimesSync(lock, new Date(Date.now() - 120_000), new Date(Date.now() - 120_000)); assert.doesNotThrow(() => claimFolder(dir)(), 'left behind by a computer that was switched off');
   writeFileSync(lock, '999999999'); assert.doesNotThrow(() => claimFolder(dir)(), 'left behind by a server that has gone');
 });
+
+test('a website that points its own name at this computer can\'t post to the local version', async () => {
+  const { assertSameOrigin } = await auth(), ask = (origin: string) => () => assertSameOrigin(post(origin, { host: new URL(origin).host, 'x-forwarded-host': new URL(origin).host }));
+  for (const mode of [{ NODE_ENV: 'production', HQ_EMBEDDED_DB: '1' }, { NODE_ENV: 'development' }] as Record<string, string>[]) {
+    set(mode); assert.throws(ask('http://evil.example:3000'), /Cross-origin/); assert.throws(ask('http://127.0.0.1.evil.example:3000'), /Cross-origin/);
+    for (const o of ['http://localhost:3000', 'http://127.0.0.1:3000', 'http://[::1]:3000', 'http://192.168.1.20:3000']) assert.doesNotThrow(ask(o), o);
+  }
+  set({ NODE_ENV: 'production' }); assert.doesNotThrow(ask('https://hq.example'), 'a hosted site has its own name');
+});
+
+test('phone mode is refused with a real database, because its connection is not encrypted', async () => {
+  const { spawnSync } = await import('node:child_process');
+  const r = spawnSync(process.execPath, ['scripts/hq-local.mjs', '--phone', '--check'], { encoding: 'utf8', env: { ...process.env, DATABASE_URL: 'postgresql://u:p@db.example/x' } });
+  assert.equal(r.status, 1); assert.match(r.stderr, /DATABASE_URL/); assert.ok(!r.stderr.includes('u:p'));
+  assert.equal(spawnSync(process.execPath, ['scripts/hq-local.mjs', '--check'], { env: { ...process.env, DATABASE_URL: 'postgresql://u:p@db.example/x' } }).status, 0);
+});

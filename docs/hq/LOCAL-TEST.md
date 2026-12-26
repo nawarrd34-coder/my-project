@@ -49,6 +49,7 @@ It shows the address for the phone and a setup token, which is asked for once. T
 | | |
 |---|---|
 | Every office, the phone and tablet layouts, tasks, approvals, reports, notifications, the assistant's direct answers, roles | Yes, with the demo workspace |
+| Alerts on a closed phone | From a codespace, while it is running. **Send a test alert** works at once; real alerts come from the live workspace only, not the demo |
 | A Salla demo store: connecting it and reading its orders | Possible from a codespace: the approval returns through your own browser. Not tried yet with the real Salla |
 | Messages that Salla, Meta or a partner send by themselves (webhooks) | **No.** They can't pass GitHub's sign-in. The headquarters reads Salla again every few minutes instead. WhatsApp messages need the hosted test site |
 

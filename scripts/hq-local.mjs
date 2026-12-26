@@ -36,9 +36,12 @@ const lock = sum([readFileSync('package-lock.json')]);
 if (!existsSync('node_modules/next/package.json') || !done('packages', lock)) {
   const npm = process.env.npm_execpath;
   if (!npm || !/npm-cli\.js$/.test(npm)) { if (!existsSync('node_modules/next/package.json')) stop('Start this with: npm run hq:local'); }
-  else run('Installing packages. The first time takes a few minutes.', npm, ['ci', '--no-audit', '--no-fund'], { NODE_ENV: 'development' });
-  writeFileSync(mark('packages'), lock);
+  else { run('Installing packages. The first time takes a few minutes.', npm, ['ci', '--no-audit', '--no-fund'], { NODE_ENV: 'development' }); writeFileSync(mark('packages'), lock); }
 }
+const { default: nextEnv } = await import(pathToFileURL(path.join(root, 'node_modules', '@next', 'env', 'dist', 'index.js')).href);
+const settings = { ...nextEnv.loadEnvConfig(root, false, { info() {}, error: console.error }).combinedEnv, ...process.env };
+if (phone && settings.DATABASE_URL?.trim()) stop('Phone mode is not encrypted, so it only works with the test records on this computer. Remove DATABASE_URL first, or start without --phone.');
+if (args.includes('--check')) process.exit(0);
 // 2. The build, only when a source file changed
 const sources = ['src', 'public', 'assets'].filter(existsSync).flatMap(files).concat(['next.config.ts', 'postcss.config.mjs', 'tsconfig.json', 'package-lock.json'].filter(existsSync));
 const code = sum(sources.flatMap((f) => { const s = statSync(f); return [f, String(s.size), s.size < 2e6 ? readFileSync(f) : String(s.mtimeMs)]; }));
@@ -56,8 +59,6 @@ if (!free) stop(`Something already uses port ${port}. If that is the headquarter
 
 const { CODESPACE_NAME: space, GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN: domain } = process.env;
 const away = space && domain ? `https://${space}-${port}.${domain}` : null, secret = randomBytes(24).toString('hex'), code1 = phone ? randomBytes(4).toString('hex') : '';
-const { default: nextEnv } = await import(pathToFileURL(path.join(root, 'node_modules', '@next', 'env', 'dist', 'index.js')).href);
-const settings = { ...nextEnv.loadEnvConfig(root, false, { info() {}, error: console.error }).combinedEnv, ...process.env };
 // An empty value here wins over the same name in .env.local, so a setting meant for the real site can't end up in the test version.
 const child = spawn(process.execPath, [path.join('node_modules', 'next', 'dist', 'bin', 'next'), 'start', '-H', host, '-p', String(port)], {
   cwd: root, stdio: ['ignore', 'pipe', 'inherit'], env: { ...env, HQ_EMBEDDED_DB: '1', CRON_SECRET: secret, HQ_SETUP_TOKEN: code1, HQ_PUBLIC_URL: away ?? '' },

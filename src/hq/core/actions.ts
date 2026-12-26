@@ -19,6 +19,7 @@ import { demoReady, resetDemo, seedDemo, simulate, SIMULATIONS } from './demo';
 import { ACCENTS, saveCompany } from './company';
 import { audit, publish } from './events';
 import { markRead, PrefsInput, savePrefs } from './notifications';
+import { addDevice, Device, DeviceAddress, pushKey, removeDevice, testDevice } from './push';
 import { can, ROLE_PERMISSIONS, visibleDepartments } from './permissions';
 import { rosterById } from './roster';
 import { getSettings, OperationsSettings, putSetting } from './settings';
@@ -275,6 +276,10 @@ export const ACTIONS = {
   }),
   'notifications.read': action(null, z.object({ ids: z.array(uuid).max(500).optional() }), (s, i) => markRead(s, i.ids)),
   'notifications.prefs': action(null, PrefsInput, (s, i) => savePrefs(s, i)),
+  'push.key': action(null, z.object({}), (s) => pushKey(s)),
+  'push.on': action(null, Device, (s, i) => addDevice(s, i)),
+  'push.off': action(null, DeviceAddress, (s, i) => removeDevice(s, i.endpoint)),
+  'push.test': action(null, DeviceAddress, (s, i) => testDevice(s, i.endpoint)),
   'company.save': action('settings.manage', z.object({ name: text(60).optional(), nameAr: z.string().trim().max(60).optional(), about: z.string().trim().max(400).optional(), accent: z.enum(ACCENTS).optional(), logo: z.string().max(600_000).nullable().optional() }), async (s, i) => {
     await saveCompany(s.companyId, i);
     await audit(live(s), s.name, 'company.save', Object.keys(i).join(', '));

@@ -320,4 +320,24 @@ do $$ declare t text; mine text := '(workspace in (current_setting(''hq.live'', 
 end $$;
 `,
   },
+  {
+    id: '008_push',
+    sql: `
+-- Whether closed devices were told. What was there before this counts as told.
+alter table hq.notifications add column pushed_at timestamptz;
+update hq.notifications set pushed_at = now();
+-- A device belongs to a sign-in and goes with it.
+create table hq.push_devices (
+  workspace text not null, endpoint_hash text not null, session_hash text not null references hq.sessions(token_hash) on delete cascade,
+  user_id uuid not null references hq.users(id) on delete cascade, subscription_enc text not null,
+  added_at timestamptz not null default now(), last_ok_at timestamptz, failures int not null default 0, primary key (workspace, endpoint_hash)
+);
+create index on hq.push_devices (session_hash);
+create index on hq.push_devices (user_id);
+alter table hq.push_devices enable row level security;
+grant select, insert, update, delete on hq.push_devices to hq_company;
+create policy own_company on hq.push_devices to hq_company
+  using (workspace in (current_setting('hq.live', true), current_setting('hq.demo', true))) with check (workspace in (current_setting('hq.live', true), current_setting('hq.demo', true)));
+`,
+  },
 ];

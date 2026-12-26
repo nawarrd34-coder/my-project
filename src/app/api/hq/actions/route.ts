@@ -1,6 +1,9 @@
+import { after } from 'next/server';
 import { ACTIONS, type ActionName } from '@/hq/core/actions';
 import { assertSameOrigin, errorResponse, HttpError, withSession } from '@/hq/core/auth';
+import { alertDevices } from '@/hq/core/push';
 import { TaskError } from '@/hq/core/tasks';
+import { asCompany } from '@/hq/db/client';
 import { ApiError } from '@/hq/integrations/http';
 import { rateLimit } from '@/lib/security/rateLimit';
 
@@ -16,7 +19,9 @@ export async function POST(req: Request) {
     if (!a) throw new HttpError(404, 'Unknown action.');
     return await withSession(a.perm, async (s) => {
       if (!rateLimit(`hq-act:${s.userId}`, 120, 60_000).allowed) throw new HttpError(429, 'Too many actions at once. Wait a moment.');
-      return Response.json({ ok: true, result: (await a.run(s, a.schema.parse(body.input ?? {}))) ?? null });
+      const result = (await a.run(s, a.schema.parse(body.input ?? {}))) ?? null;
+      after(() => asCompany(s.companyId, () => alertDevices(s.workspace))); // someone may now be asked for a decision
+      return Response.json({ ok: true, result });
     }, failed);
   } catch (e) { return failed(e); }
 }
